@@ -690,6 +690,42 @@ function _messageVirtualWindow(opts){
     tailStart,
   };
 }
+function _messageVirtualWindowAlignedToTurns(windowMetrics, visWithIdx, heights, defaultHeight){
+  if(!windowMetrics||!windowMetrics.virtualized||!Array.isArray(visWithIdx)||!visWithIdx.length) return windowMetrics;
+  const total=visWithIdx.length;
+  const roleAt=(idx)=>String(visWithIdx[idx]&&visWithIdx[idx].m&&visWithIdx[idx].m.role||'').toLowerCase();
+  const turnStartAtOrBefore=(idx)=>{
+    for(let i=Math.min(total-1,Math.max(0,Number(idx)||0));i>=0;i--){
+      if(roleAt(i)==='user') return i;
+    }
+    return 0;
+  };
+  const nextTurnStartAtOrAfter=(idx)=>{
+    const start=Math.max(0,Number(idx)||0);
+    if(start>=total) return total;
+    for(let i=start;i<total;i++){
+      if(roleAt(i)==='user') return i;
+    }
+    return total;
+  };
+  const originalStart=Math.max(0,Number(windowMetrics.start)||0);
+  const originalEnd=Math.max(originalStart,Number(windowMetrics.end)||0);
+  const originalTailStart=Math.max(0,Number(windowMetrics.tailStart)||0);
+  const start=turnStartAtOrBefore(originalStart);
+  const end=nextTurnStartAtOrAfter(originalEnd);
+  const tailStart=originalTailStart>=total?total:turnStartAtOrBefore(originalTailStart);
+  const cached=Array.isArray(heights)?heights:[];
+  const fallback=Math.max(1,Number(defaultHeight)||1);
+  const rowHeight=(idx)=>{
+    const value=Number(cached[idx]);
+    return Number.isFinite(value)&&value>0?value:fallback;
+  };
+  let topPad=0;
+  for(let i=0;i<start;i++) topPad+=rowHeight(i);
+  let bottomPad=0;
+  for(let i=end;i<tailStart;i++) bottomPad+=rowHeight(i);
+  return {...windowMetrics,start,end,tailStart,topPad,bottomPad};
+}
 function _messageVirtualSpacer(height, where){
   const spacer=document.createElement('div');
   spacer.className='message-virtual-spacer';
@@ -835,7 +871,7 @@ function _currentMessageVirtualWindow(visWithIdx, keepTailCount){
     const tailStart=Math.max(0, total-Math.max(0, Number(keepTailCount)||0));
     return {virtualized:false,start:0,end:total,topPad:0,bottomPad:0,total,tailStart};
   }
-  return _messageVirtualWindow({
+  const windowMetrics=_messageVirtualWindow({
     total:visWithIdx.length,
     scrollTop:container?container.scrollTop:0,
     viewportHeight:container?container.clientHeight:(_messageVirtualEstimatedRowHeight*6),
@@ -844,6 +880,12 @@ function _currentMessageVirtualWindow(visWithIdx, keepTailCount){
     roleForIdx:idx=>_messageVirtualRoleForEntry(visWithIdx[idx]),
     keepTailCount,
   });
+  return _messageVirtualWindowAlignedToTurns(
+    windowMetrics,
+    visWithIdx,
+    _messageVirtualHeightCache,
+    _messageVirtualEstimatedRowHeight
+  );
 }
 function _messageVirtualPrependedHeightDelta(prependedRenderableCount){
   const count=Math.max(0, Number(prependedRenderableCount)||0);
