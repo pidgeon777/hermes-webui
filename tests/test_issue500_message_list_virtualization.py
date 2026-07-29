@@ -560,9 +560,11 @@ function $(id){ return {scrollTop: 5000, clientHeight: 720}; }
 function _messageVirtualRoleForEntry(){ return 'default'; }
 const window = {};
 eval(extractFunc('_messageVirtualWindow'));
+eval(extractFunc('_messageVirtualWindowAlignedToTurns'));
 eval(extractFunc('_currentMessageVirtualWindow'));
-// 200 visible messages — well over the 80 threshold
-const visWithIdx = Array.from({length: 200}, (_, i) => ({rawIdx: i}));
+// 200 visible messages — well over the 80 threshold, grouped into realistic
+// user-led turns so turn-aligned virtualization can preserve atomic boundaries.
+const visWithIdx = Array.from({length: 200}, (_, i) => ({rawIdx: i, m:{role:i%10===0?'user':'assistant'}}));
 // OFF: opt-out → full render
 window._virtualizeTranscript = false;
 const off = _currentMessageVirtualWindow(visWithIdx, 50);
