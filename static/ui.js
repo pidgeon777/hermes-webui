@@ -1480,6 +1480,7 @@ function _scheduleMessageVirtualizedRender(force){
     _msgNodeRecycleEnabled=true;
     try{
       _compensateScrollForMeasurementDelta(()=>{ renderMessages({ preserveScroll:true }); });
+      _messageVirtualWindowKey=liveKey;
     }
     finally{ _msgNodeRecycleEnabled=false; }
   });
