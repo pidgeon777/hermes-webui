@@ -3204,6 +3204,8 @@ window._mirrorSpeechSettingsFromServer=_mirrorSpeechSettingsFromServer;
     window._showBusyPlaceholderHint=!!s.show_busy_placeholder_hint;
     window._newChatOnWorkspaceSwitch=!!s.new_chat_on_workspace_switch;  // #5473 opt-in
     window._sessionEndlessScrollEnabled=!!s.session_endless_scroll;
+    const _configuredTranscriptPageSize=parseInt(s.transcript_page_size,10);
+    window._transcriptPageSize=(Number.isFinite(_configuredTranscriptPageSize)&&_configuredTranscriptPageSize>=1&&_configuredTranscriptPageSize<=9999)?_configuredTranscriptPageSize:5;
     window._autoScrollFollow=s.auto_scroll_follow!==false;
     window._largeTextPasteAsAttachment=s.large_text_paste_as_attachment!==false;
     window._projectQuickCreate=!!s.project_quick_create_buttons;

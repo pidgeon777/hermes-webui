@@ -2914,8 +2914,8 @@ function _resolveSessionModelForDisplaySoon(sid){
   },0);
 }
 
-// Tracks whether the current session has older messages that were not
-// loaded during the initial paginated fetch (msg_limit window).
+// Tracks whether the current session has older complete conversation turns
+// that were not loaded during the initial paginated fetch.
 // When true, scrolling to the top triggers _loadOlderMessages().
 let _messagesTruncated = false;
 
@@ -2923,11 +2923,14 @@ let _messagesTruncated = false;
 // Called after loadSession fetches metadata (messages=0).
 // Idempotent: if messages are already in S.messages, resolves immediately.
 // Handles streaming sessions specially: restores from INFLIGHT cache or API.
-// msg_limit (default 30): fetch a tail window with roughly N visible
-// user/assistant rows for fast switching. Tool rows inside the window are
-// server-bounded and do not consume the visible-message budget.
-// Older messages are loaded on-demand via _loadOlderMessages().
-const _INITIAL_MSG_LIMIT = 30;
+// turn_limit: fetch a configurable tail window with N complete user-led turns.
+// Every assistant segment, thinking row, tool call, and tool result within a
+// turn remains intact and is rendered by the unchanged upstream pipeline.
+// Older turns are loaded on-demand via _loadOlderMessages().
+function _getTranscriptPageSize(){
+  const value=Number(typeof window!=='undefined'?window._transcriptPageSize:5);
+  return Number.isFinite(value)&&value>=1&&value<=9999?Math.floor(value):5;
+}
 let _sameSessionForceReloadHint = null;
 
 function _currentLoadedRenderableMessageCount(){
@@ -2942,8 +2945,17 @@ function _currentLoadedRenderableMessageCount(){
   return count;
 }
 
+function _currentLoadedConversationTurnCount(){
+  let count=0;
+  for(const message of (S.messages||[])){
+    if(message&&String(message.role||'').toLowerCase()==='user') count+=1;
+  }
+  return count;
+}
+
 function _captureSameSessionForceReloadHint(sid){
   const loadedRenderableCount=_currentLoadedRenderableMessageCount();
+  const loadedTurnCount=_currentLoadedConversationTurnCount();
   const loadedMessageCount=Array.isArray(S.messages)?S.messages.length:0;
   const knownMessageCount=Number(S.session&&S.session.session_id===sid&&S.session.message_count)||loadedMessageCount;
   if(!sid || (loadedRenderableCount<=0 && loadedMessageCount<=0)){
@@ -2953,6 +2965,7 @@ function _captureSameSessionForceReloadHint(sid){
   _sameSessionForceReloadHint={
     session_id:sid,
     loaded_renderable_count:loadedRenderableCount,
+    loaded_turn_count:loadedTurnCount,
     loaded_message_count:loadedMessageCount,
     message_count:knownMessageCount,
     truncated:!!_messagesTruncated,
@@ -2968,16 +2981,14 @@ function _messageReloadLimitForSession(sid){
   const hint=_sameSessionForceReloadHint;
   if(hint&&hint.session_id===sid){
     const loadedRenderableCount=Math.max(0,Number(hint.loaded_renderable_count)||0);
+    const loadedTurnCount=Math.max(0,Number(hint.loaded_turn_count)||0);
     const loadedMessageCount=Math.max(0,Number(hint.loaded_message_count)||0);
     if(loadedRenderableCount>0 || loadedMessageCount>0){
       if(!hint.truncated) return null;
-      const previousMessageCount=Math.max(0,Number(hint.message_count)||0);
-      const currentMessageCount=Math.max(0,Number(S.session&&S.session.session_id===sid&&S.session.message_count)||0);
-      const appendedMessageCount=Math.max(0,currentMessageCount-previousMessageCount);
-      return Math.max(_INITIAL_MSG_LIMIT,loadedRenderableCount,loadedMessageCount+appendedMessageCount);
+      return Math.max(_getTranscriptPageSize(),loadedTurnCount);
     }
   }
-  return _INITIAL_MSG_LIMIT;
+  return _getTranscriptPageSize();
 }
 
 function _syncToolCallsForLoadedMessages(messages, sessionToolCalls){
@@ -3031,16 +3042,12 @@ async function _ensureMessagesLoaded(sid, opts) {
     return;
   }
   // Fetch session messages with a tail window for fast initial load.
-  const reloadLimit = _messageReloadLimitForSession(sid); // defaults to _INITIAL_MSG_LIMIT
-  const reloadLimitParam = reloadLimit ? `&msg_limit=${reloadLimit}` : '';
-  // Older frontends used expand_renderable=1 to request visible-row expansion.
-  // The server now counts msg_limit by visible transcript rows by default; keep
-  // the flag for compatibility with mixed-version deployments.
-  const expandParam = reloadLimit ? '&expand_renderable=1' : '';
+  const reloadLimit = _messageReloadLimitForSession(sid); // complete user-led turns
+  const reloadLimitParam = reloadLimit ? `&turn_limit=${reloadLimit}` : '';
   let data;
   try {
     data = await api(
-      `/api/session?session_id=${encodeURIComponent(sid)}&messages=1&resolve_model=0${reloadLimitParam}${expandParam}`,
+      `/api/session?session_id=${encodeURIComponent(sid)}&messages=1&resolve_model=0${reloadLimitParam}`,
       {timeoutMs:120000}
     );
   } finally {
@@ -3503,7 +3510,7 @@ function _mergeInflightTailMessages(baseMessages, inflightMessages){
 let _loadingOlder = false;
 // _oldestIdx tracks the index (in the server's full message array) of the
 // oldest message currently loaded in S.messages. Starts at 0 when all
-// messages are loaded, or > 0 when truncated by msg_limit.
+// messages are loaded, or > 0 when a bounded turn window was returned.
 let _oldestIdx = 0;
 // Generation token bumped every time S.messages is wholesale-replaced
 // (rather than incrementally extended). _loadOlderMessages snapshots it
@@ -3534,13 +3541,14 @@ async function _loadOlderMessages() {
     // Ask the server for a larger authoritative tail window instead of a
     // separate msg_before page. The same /api/session contract handles both —
     // post-#2716 the backend always runs the full append-only merge, so a
-    // larger msg_limit on the same call produces the same merged transcript
+    // larger turn_limit on the same call produces the same merged transcript
     // we'd get by stitching pages, but without client-side index bookkeeping.
-    // Cumulative growth: each "load more" asks for currentLoaded + 30, and the
+    // Cumulative growth: each "load more" asks for currentLoaded + pageSize, and the
     // newly exposed head is what we expose to the user.
-    const requestedLimit = Math.max(_INITIAL_MSG_LIMIT, (S.messages || []).length + _INITIAL_MSG_LIMIT);
+    const pageSize=_getTranscriptPageSize();
+    const requestedLimit = Math.max(pageSize, _currentLoadedConversationTurnCount() + pageSize);
     const data = await api(
-      `/api/session?session_id=${encodeURIComponent(sid)}&messages=1&resolve_model=0&msg_limit=${requestedLimit}`,
+      `/api/session?session_id=${encodeURIComponent(sid)}&messages=1&resolve_model=0&turn_limit=${requestedLimit}`,
       {timeoutMs:120000}
     );
     // Guard: api() may have redirected (401) and returned undefined.
@@ -3587,7 +3595,7 @@ async function _loadOlderMessages() {
       // correctness-preserving alternative. Same guards reapplied because
       // we just awaited again.
       const fallback = await api(
-        `/api/session?session_id=${encodeURIComponent(sid)}&messages=1&resolve_model=0&msg_before=${_oldestIdx}&msg_limit=${_INITIAL_MSG_LIMIT}`,
+        `/api/session?session_id=${encodeURIComponent(sid)}&messages=1&resolve_model=0&msg_before=${_oldestIdx}&turn_limit=${pageSize}`,
         {timeoutMs:120000}
       );
       if (!fallback || !fallback.session) { _loadingOlder = false; return; }
@@ -3670,7 +3678,7 @@ async function _loadOlderMessages() {
 }
 
 // Ensure the full message history is loaded (for undo, export, etc).
-// If the session was loaded with msg_limit, this fetches all messages.
+// If the session was loaded with a bounded turn window, this fetches all messages.
 //
 // Race-safety (#1937): with the endless-scroll opt-in, _loadOlderMessages
 // may be in flight when this runs (e.g. user scrolled near the top, then

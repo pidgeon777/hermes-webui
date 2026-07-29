@@ -8440,6 +8440,37 @@ def _message_window_for_display(messages, msg_limit=None, msg_before=None, expan
     return window, start_idx
 
 
+def _message_window_for_turns(messages, turn_limit=None, msg_before=None) -> tuple[list, int]:
+    """Return complete user-led turns without slicing assistant work.
+
+    A turn starts at a ``role:user`` row and owns every following row up to the
+    next user row. Assistant segments, reasoning rows, tool calls, and tool
+    results remain untouched. ``msg_limit`` keeps its existing semantics; this
+    helper is only for bounded conversation-history paging.
+    """
+    messages = list(messages or [])
+    if msg_before is not None:
+        before_idx = max(0, min(int(msg_before), len(messages)))
+    else:
+        before_idx = len(messages)
+    source = messages[:before_idx]
+    if not source:
+        return [], 0
+    if not turn_limit:
+        return source, 0
+    limit = max(1, int(turn_limit))
+    user_indices = [
+        idx
+        for idx, message in enumerate(source)
+        if isinstance(message, dict)
+        and str(message.get("role") or "").strip().lower() == "user"
+    ]
+    if len(user_indices) <= limit:
+        return source, 0
+    start_idx = user_indices[-limit]
+    return source[start_idx:], start_idx
+
+
 _LIMITED_TOOL_CONTENT_MAX_CHARS = 4096
 _LIMITED_TOOL_CONTENT_NOTICE = (
     "\n\n[Tool output truncated in paginated session response; "
@@ -12343,6 +12374,13 @@ def handle_get(handler, parsed) -> bool:
             msg_limit = max(1, int(_msg_limit)) if _msg_limit else None
         except (ValueError, TypeError):
             msg_limit = None
+        # ?turn_limit=N returns N complete user-led question/answer turns.
+        # It never slices inside one assistant response.
+        _turn_limit = query.get("turn_limit", [None])[0]
+        try:
+            turn_limit = max(1, int(_turn_limit)) if _turn_limit else None
+        except (ValueError, TypeError):
+            turn_limit = None
         # ?msg_before=N — 0-based index into the full message array.
         # Returns messages before this index (for scroll-to-top lazy loading).
         # Combined with msg_limit for paging.
@@ -12482,12 +12520,19 @@ def handle_get(handler, parsed) -> bool:
                 _summary_message_count = None
                 _summary_last_message_at = None
             if load_messages:
-                _truncated_msgs, _messages_offset = _message_window_for_display(
-                    _all_msgs,
-                    msg_limit=msg_limit,
-                    msg_before=msg_before,
-                    expand_renderable=expand_renderable,
-                )
+                if turn_limit is not None:
+                    _truncated_msgs, _messages_offset = _message_window_for_turns(
+                        _all_msgs,
+                        turn_limit=turn_limit,
+                        msg_before=msg_before,
+                    )
+                else:
+                    _truncated_msgs, _messages_offset = _message_window_for_display(
+                        _all_msgs,
+                        msg_limit=msg_limit,
+                        msg_before=msg_before,
+                        expand_renderable=expand_renderable,
+                    )
                 if msg_limit is not None:
                     _truncated_msgs = _messages_for_limited_payload(_truncated_msgs)
                 _truncated_msgs = _hydrate_anchor_activity_scenes(
@@ -12503,7 +12548,7 @@ def handle_get(handler, parsed) -> bool:
             # Frontend uses this as cursor for scroll-to-top paging.
             _windowed_messages = (
                 load_messages
-                and msg_limit is not None
+                and (msg_limit is not None or turn_limit is not None)
                 and (msg_before is not None or len(_truncated_msgs) < len(_all_msgs))
             )
             # Resolve effective context_length with model-metadata fallback so
@@ -12666,7 +12711,7 @@ def handle_get(handler, parsed) -> bool:
             # Signal to the frontend that older messages were omitted. The
             # message window cursor already reflects visible-row pagination and
             # avoids false positives when raw hidden tool rows exceed msg_limit.
-            _truncated = load_messages and msg_limit is not None and _messages_offset > 0
+            _truncated = load_messages and (msg_limit is not None or turn_limit is not None) and _messages_offset > 0
             raw["_messages_truncated"] = _truncated
             raw["_messages_offset"] = _messages_offset
             _t4 = _time.monotonic()

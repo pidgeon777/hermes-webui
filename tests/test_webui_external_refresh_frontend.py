@@ -420,14 +420,14 @@ def test_same_session_force_reload_keeps_loaded_transcript_width_hint():
     assert "function _captureSameSessionForceReloadHint(sid)" in SESSIONS_JS
     assert "if(!sid || _sameSessionForceReloadHint.session_id===sid) _sameSessionForceReloadHint=null;" in SESSIONS_JS
     assert "loaded_renderable_count:loadedRenderableCount" in SESSIONS_JS
+    assert "loaded_turn_count:loadedTurnCount" in SESSIONS_JS
     assert "message_count:knownMessageCount" in SESSIONS_JS
     assert "truncated:!!_messagesTruncated" in SESSIONS_JS
     assert "function _messageReloadLimitForSession(sid)" in SESSIONS_JS
     assert "if(!hint.truncated) return null;" in SESSIONS_JS
-    assert "const appendedMessageCount=Math.max(0,currentMessageCount-previousMessageCount);" in SESSIONS_JS
-    assert "return Math.max(_INITIAL_MSG_LIMIT,loadedRenderableCount,loadedMessageCount+appendedMessageCount);" in SESSIONS_JS
+    assert "return Math.max(_getTranscriptPageSize(),loadedTurnCount);" in SESSIONS_JS
     assert "const reloadLimit = _messageReloadLimitForSession(sid);" in SESSIONS_JS
-    assert "const reloadLimitParam = reloadLimit ? `&msg_limit=${reloadLimit}` : '';" in SESSIONS_JS
+    assert "const reloadLimitParam = reloadLimit ? `&turn_limit=${reloadLimit}` : '';" in SESSIONS_JS
     assert "if (_ownsLoad()) _clearSameSessionForceReloadHint(sid);" in SESSIONS_JS
 
     load_start = SESSIONS_JS.index("async function loadSession(sid)")

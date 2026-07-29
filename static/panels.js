@@ -8405,6 +8405,12 @@ function _syncStructuredCodeLinesEnabled(){
   linesField.style.opacity=isAuto?'':'0.5';
 }
 
+function _transcriptPageSizeFromUi(){
+  const field=$('settingsTranscriptPageSize');
+  const value=parseInt((field||{}).value,10);
+  return (Number.isFinite(value)&&value>=1&&value<=9999)?value:5;
+}
+
 function _appearancePayloadFromUi(){
   const worklogDetailsExpanded=!!($('settingsWorklogDetailsExpandedDefault')||{}).checked;
   const chatActivityModeSel=$('settingsChatActivityDisplayMode');
@@ -8417,6 +8423,7 @@ function _appearancePayloadFromUi(){
       : 'compact_worklog',
     session_jump_buttons: !!($('settingsSessionJumpButtons')||{}).checked,
     session_endless_scroll: !!($('settingsSessionEndlessScroll')||{}).checked,
+    transcript_page_size: _transcriptPageSizeFromUi(),
     auto_scroll_follow: !!($('settingsAutoScrollFollow')||{}).checked,
     render_user_markdown: !!($('settingsRenderUserMarkdown')||{}).checked,
     large_text_paste_as_attachment: !!($('settingsLargeTextPasteAsAttachment')||{}).checked,
@@ -8511,6 +8518,12 @@ async function _autosaveAppearanceSettings(payload){
       if(typeof _applySessionNavigationPrefs==='function') _applySessionNavigationPrefs();
     }
     window._sessionEndlessScrollEnabled=!!(saved&&saved.session_endless_scroll);
+    if(saved&&Object.prototype.hasOwnProperty.call(saved,'transcript_page_size')){
+      const pageSize=parseInt(saved.transcript_page_size,10);
+      window._transcriptPageSize=(Number.isFinite(pageSize)&&pageSize>=1&&pageSize<=9999)?pageSize:5;
+      const pageSizeField=$('settingsTranscriptPageSize');
+      if(pageSizeField) pageSizeField.value=window._transcriptPageSize;
+    }
     window._autoScrollFollow=!saved||saved.auto_scroll_follow!==false;
     window._largeTextPasteAsAttachment=!saved||saved.large_text_paste_as_attachment!==false;
     window._projectQuickCreate=!!(saved&&saved.project_quick_create_buttons);
@@ -8923,6 +8936,18 @@ async function loadSettingsPanel(){
         window._sessionEndlessScrollEnabled=this.checked;
         _scheduleAppearanceAutosave();
       };
+    }
+    const transcriptPageSizeField=$('settingsTranscriptPageSize');
+    if(transcriptPageSizeField){
+      const pageSize=parseInt(settings.transcript_page_size,10);
+      transcriptPageSizeField.value=(Number.isFinite(pageSize)&&pageSize>=1&&pageSize<=9999)?pageSize:5;
+      window._transcriptPageSize=parseInt(transcriptPageSizeField.value,10)||5;
+      transcriptPageSizeField.addEventListener('change',function(){
+        const normalized=_transcriptPageSizeFromUi();
+        transcriptPageSizeField.value=normalized;
+        window._transcriptPageSize=normalized;
+        _scheduleAppearanceAutosave();
+      },{once:false});
     }
     const autoScrollFollowCb=$('settingsAutoScrollFollow');
     if(autoScrollFollowCb){
