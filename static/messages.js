@@ -2015,6 +2015,46 @@ function closeOtherLiveStreams(activeSid){
   }
 }
 
+function _transcriptPageSizeForSettlement(){
+  const value=Number(typeof window!=='undefined'?window._transcriptPageSize:5);
+  return Number.isFinite(value)&&value>=1&&value<=9999?Math.floor(value):5;
+}
+
+function _boundedDoneSessionSnapshot(previousMessages, completedSession, wasTruncated, previousOffset){
+  const fullMessages=Array.isArray(completedSession&&completedSession.messages)
+    ? completedSession.messages.filter(message=>message&&message.role)
+    : [];
+  if(!wasTruncated || !fullMessages.length){
+    return {
+      messages:fullMessages,
+      truncated:!!(completedSession&&completedSession._messages_truncated),
+      offset:Number(completedSession&&completedSession._messages_offset)||0,
+    };
+  }
+  const previous=Array.isArray(previousMessages)?previousMessages:[];
+  const previousTurns=previous.reduce((count,message)=>{
+    return count+((message&&String(message.role||'').toLowerCase()==='user')?1:0);
+  },0);
+  // The live window already contains the just-sent user message before `done`.
+  // Preserve the capacity the reader had before sending, not that capacity plus
+  // the in-flight turn; otherwise every completed request grows the DOM forever.
+  const previousCapacity=Math.max(0,previousTurns-1);
+  const keepTurns=Math.max(_transcriptPageSizeForSettlement(),previousCapacity);
+  const userIndices=[];
+  for(let idx=0;idx<fullMessages.length;idx+=1){
+    if(String(fullMessages[idx].role||'').toLowerCase()==='user') userIndices.push(idx);
+  }
+  const start=userIndices.length>keepTurns?userIndices[userIndices.length-keepTurns]:0;
+  const messages=fullMessages.slice(start);
+  const totalCount=Math.max(fullMessages.length,Number(completedSession&&completedSession.message_count)||0);
+  const offset=Math.max(0,totalCount-messages.length);
+  return {
+    messages,
+    truncated:offset>0,
+    offset:offset>0?offset:Math.max(0,Number(previousOffset)||0),
+  };
+}
+
 function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
   if(!activeSid||!streamId) return;
   const reconnecting=!!options.reconnecting;
@@ -5775,9 +5815,15 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           const _prevCost=(S.session&&S.session.estimated_cost)||0;
           const _prevCacheRead=(S.session&&S.session.cache_read_tokens)||0;
           const _prevCacheWrite=(S.session&&S.session.cache_write_tokens)||0;
-          S.session=d.session;S.messages=_carryForwardEphemeralTurnFields(S.messages||[], d.session.messages||[]);if(typeof _messagesTruncated!=='undefined')_messagesTruncated=!!d.session._messages_truncated;
-          // #4720: reset _oldestIdx (full-load symmetry; keeps the #4613 anchor aligned).
-          if(typeof _oldestIdx!=='undefined')_oldestIdx=d.session._messages_offset||0;
+          const _boundedDone=_boundedDoneSessionSnapshot(
+            S.messages||[],
+            d.session,
+            typeof _messagesTruncated!=='undefined'&&_messagesTruncated,
+            typeof _oldestIdx!=='undefined'?_oldestIdx:0
+          );
+          S.session=d.session;S.messages=_carryForwardEphemeralTurnFields(S.messages||[], _boundedDone.messages);
+          if(typeof _messagesTruncated!=='undefined')_messagesTruncated=_boundedDone.truncated;
+          if(typeof _oldestIdx!=='undefined')_oldestIdx=_boundedDone.offset;
           S.messages=_filterRecoveryControlMessages(S.messages || []);
           if(typeof _hydrateTodosFromSession==='function') _hydrateTodosFromSession(S.session);
           if(typeof clearVisibleMessageRowCache==='function') clearVisibleMessageRowCache();
