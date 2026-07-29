@@ -5672,6 +5672,19 @@ function _recordNonMessageScrollIntent(e){
     if(bottomDistance>120) _lastMessageScrollIntentMs=performance.now();
   }
   if(typeof e.deltaY==='number'&&e.deltaY<0) _lastMessageWheelIntentMs=performance.now();
+  const gentleWheelDuringProgrammaticFollow=typeof e.deltaY==='number'&&e.deltaY<0&&_programmaticScroll;
+  if(gentleWheelDuringProgrammaticFollow){
+    // A low-delta trackpad tick can race the streaming auto-follow write. The
+    // resulting native scroll event is ignored while _programmaticScroll is set,
+    // so treat the trusted wheel intent itself as authoritative and sticky-unpin
+    // immediately. Outside this race the existing -30 threshold still filters
+    // momentum/jitter before unpinning.
+    _cancelBottomSettle();
+    _messageUserUnpinned=true;
+    _nearBottomCount=0;
+    _scrollPinned=false;
+    _programmaticScroll=false;
+  }
   if(e.type==='touchmove'||(typeof e.deltaY==='number'&&e.deltaY< -30)){
     _cancelBottomSettle();
     if(e.type==='touchmove') _markMessageTouchScrollIntent(true);
@@ -15423,7 +15436,7 @@ function renderMessages(options){
   const assistantTurnFinalVisibleContentByRawIdx=_assistantTurnFinalVisibleContentMap(visWithIdx);
   const assistantTurnVisibleContentByRawIdx=_assistantTurnVisibleContentMap(visWithIdx);
   const hasServerOlder=!!(typeof _messagesTruncated!=='undefined' && _messagesTruncated && S.messages.length>0);
-  const serverOlderCount=hasServerOlder&&Number.isFinite(Number(_oldestIdx))?Math.max(0,Number(_oldestIdx)):0;
+  const historyTurnPageSize=(typeof _getTranscriptPageSize==='function')?_getTranscriptPageSize():5;
   if(typeof _applySessionNavigationPrefs==='function') _applySessionNavigationPrefs();
   if(virtualWindow.virtualized&&virtualWindow.topPad>0){
     inner.appendChild(_messageVirtualSpacer(virtualWindow.topPad,'before'));
@@ -15433,9 +15446,7 @@ function renderMessages(options){
     indicator.type='button';
     indicator.id='loadOlderIndicator';
     indicator.className='load-older-indicator message-window-load-earlier';
-    indicator.textContent=serverOlderCount>0
-      ? `Load earlier messages (${serverOlderCount} older)`
-      : (typeof t==='function'?t('load_older_messages'):'Load earlier messages');
+    indicator.textContent=`Load up to ${historyTurnPageSize} earlier ${historyTurnPageSize===1?'turn':'turns'}`;
     inner.appendChild(indicator);
     _wireMessageWindowLoadEarlierButton();
   }

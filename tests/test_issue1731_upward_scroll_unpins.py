@@ -14,9 +14,28 @@ unpin path while preserving it for the re-pin path (which is what the
 """
 
 from pathlib import Path
+import shutil
+import subprocess
+
+import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 UI_JS = (REPO / "static" / "ui.js").read_text(encoding="utf-8")
+NODE = shutil.which("node")
+
+
+def _function_source(name: str) -> str:
+    start = UI_JS.index(f"function {name}(")
+    brace = UI_JS.index("{", start)
+    depth = 0
+    for idx in range(brace, len(UI_JS)):
+        if UI_JS[idx] == "{":
+            depth += 1
+        elif UI_JS[idx] == "}":
+            depth -= 1
+            if depth == 0:
+                return UI_JS[start : idx + 1]
+    raise AssertionError(f"Could not extract {name}")
 
 
 def _scroll_listener_block() -> str:
@@ -107,6 +126,64 @@ def test_wheel_touch_upward_intent_unpins_immediately_inside_messages():
     fn = UI_JS[fn_start:fn_end]
     assert "_messageUserUnpinned=true" in fn.replace(" ", "")
     assert "e.deltaY< -30" in fn and "e.type==='touchmove'" in fn
+
+
+def test_gentle_upward_wheel_overrides_active_programmatic_follow_latch():
+    """A low-delta trackpad tick must win when it races an auto-follow write.
+
+    Otherwise the native scroll event is discarded by ``_programmaticScroll``
+    and the next streaming update snaps the reader straight back to the bottom.
+    """
+    fn_start = UI_JS.index("function _recordNonMessageScrollIntent")
+    fn_end = UI_JS.index("function _recentNonMessageScrollIntent", fn_start)
+    compact = UI_JS[fn_start:fn_end].replace(" ", "").replace("\n", "")
+    assert "e.deltaY<0&&_programmaticScroll" in compact
+    assert "_messageUserUnpinned=true" in compact
+    assert "_scrollPinned=false" in compact
+    assert "_cancelBottomSettle()" in compact
+
+
+@pytest.mark.skipif(NODE is None, reason="node is required for wheel race behavior test")
+def test_gentle_wheel_behavior_only_overrides_an_active_follow_write():
+    fn = _function_source("_recordNonMessageScrollIntent")
+    script = f"""
+const assert=require('assert');
+const child={{}};
+const el={{
+  contains(target){{return target===child;}},
+  scrollHeight:5000,scrollTop:4500,clientHeight:500,
+}};
+const document={{getElementById(id){{return id==='messages'?el:null;}}}};
+const performance={{now(){{return 1000;}}}};
+let _lastNonMessageScrollIntentMs=-Infinity;
+let _lastMessageScrollIntentMs=-Infinity;
+let _lastMessageWheelIntentMs=-Infinity;
+let _messageUserUnpinned=false;
+let _nearBottomCount=2;
+let _scrollPinned=true;
+let _programmaticScroll=true;
+let cancelled=0;
+function _cancelBottomSettle(){{cancelled+=1;}}
+function _markMessageTouchScrollIntent(){{}}
+let _touchStartY=null;
+{fn}
+_recordNonMessageScrollIntent({{target:child,type:'wheel',deltaY:-5}});
+assert.strictEqual(_messageUserUnpinned,true);
+assert.strictEqual(_scrollPinned,false);
+assert.strictEqual(_programmaticScroll,false);
+assert.strictEqual(cancelled,1);
+
+_messageUserUnpinned=false;
+_scrollPinned=true;
+_programmaticScroll=false;
+_nearBottomCount=2;
+cancelled=0;
+_recordNonMessageScrollIntent({{target:child,type:'wheel',deltaY:-5}});
+assert.strictEqual(_messageUserUnpinned,false);
+assert.strictEqual(_scrollPinned,true);
+assert.strictEqual(cancelled,0);
+"""
+    subprocess.run([NODE, "-e", script], cwd=REPO, check=True, capture_output=True, text=True)
 
 
 def test_downward_path_preserves_macos_momentum_hysteresis():
