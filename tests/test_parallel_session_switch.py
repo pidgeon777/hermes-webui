@@ -431,21 +431,17 @@ class TestMessagePaginationBackend:
 
 
 class TestMessagePaginationFrontend:
-    """Frontend sessions.js must use msg_limit for initial load and expose
+    """Frontend sessions.js paginates complete user-led turns and exposes
     _loadOlderMessages for scroll-to-top lazy loading."""
 
-    def test_ensure_messages_uses_msg_limit(self):
-        """_ensureMessagesLoaded must send msg_limit parameter."""
+    def test_ensure_messages_uses_complete_turn_limit(self):
+        """_ensureMessagesLoaded must request the configured complete-turn tail."""
         fn_start = SESSIONS_JS.find("async function _ensureMessagesLoaded")
         fn_end = SESSIONS_JS.find("\n}", fn_start) + 2
         fn_body = SESSIONS_JS[fn_start:fn_end]
 
-        assert "msg_limit=" in fn_body, (
-            "_ensureMessagesLoaded should include msg_limit parameter in the API call"
-        )
-        assert "_INITIAL_MSG_LIMIT" in fn_body, (
-            "_ensureMessagesLoaded should use _INITIAL_MSG_LIMIT constant"
-        )
+        assert "turn_limit=${boundedReloadTurnLimit}" in fn_body
+        assert "_messageReloadTurnLimitForSession" in fn_body
 
     def test_truncation_tracking(self):
         """_messagesTruncated must be set from the server response."""
@@ -465,23 +461,17 @@ class TestMessagePaginationFrontend:
         """_loadOlderMessages must be defined for scroll-to-top loading."""
         assert "async function _loadOlderMessages" in SESSIONS_JS
 
-    def test_load_older_uses_cumulative_tail_limit(self):
-        """_loadOlderMessages requests a larger authoritative tail window via msg_limit.
-
-        The cumulative tail path is the default. msg_before remains in the
-        body as the race-fallback request when the suffix-continuity check
-        fails.
-        """
+    def test_load_older_uses_one_fixed_complete_turn_page(self):
+        """_loadOlderMessages keeps request cost independent of loaded history."""
         fn_start = SESSIONS_JS.find("async function _loadOlderMessages")
         fn_end = SESSIONS_JS.find("\n}", fn_start) + 2
         fn_body = SESSIONS_JS[fn_start:fn_end]
 
-        assert "requestedLimit" in fn_body
-        assert "S.messages || []" in fn_body
-        assert "msg_limit=${requestedLimit}" in fn_body
-        assert "tailMatches" in fn_body
-        # Race fallback still issues the legacy msg_before page request.
-        assert "msg_before=${_oldestIdx}" in fn_body
+        assert fn_body.count("await api(") == 1
+        assert "msg_before=${_oldestIdx}&turn_limit=${pageSize}" in fn_body
+        assert "nextMessages = [...olderMsgs, ...S.messages]" in fn_body
+        assert "requestedLimit" not in fn_body
+        assert "msg_limit=" not in fn_body
 
     def test_ensure_all_messages_function_exists(self):
         """_ensureAllMessagesLoaded must exist for operations needing full history."""

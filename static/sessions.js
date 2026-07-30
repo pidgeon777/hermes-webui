@@ -2995,54 +2995,38 @@ let _messagesTruncated = false;
 // Called after loadSession fetches metadata (messages=0).
 // Idempotent: if messages are already in S.messages, resolves immediately.
 // Handles streaming sessions specially: restores from INFLIGHT cache or API.
-// msg_limit (default 30): fetch a tail window with roughly N visible
-// user/assistant rows for fast switching. Tool rows inside the window are
-// server-bounded and do not consume the visible-message budget.
-// Older messages are loaded on-demand via _loadOlderMessages().
-const _INITIAL_MSG_LIMIT = 30;
-// ============================================================================
-// COUPLED CONSTANT — keep in sync with api/routes.py:_MAX_MSG_LIMIT.
-// ============================================================================
-// This is a hand-mirrored copy of the backend's GET /api/session ?msg_limit=
-// ceiling. _loadOlderMessages grows its msg_limit tail window by
-// +_INITIAL_MSG_LIMIT each load; once growth would exceed this ceiling the
-// server clamps and the tail stops growing, so we switch to msg_before paging
-// (a fixed-size backward page keyed off _oldestIdx) instead. This const is the
-// static FALLBACK default only — the live ceiling is read from the /api/session
-// `_msg_limit_max` metadata into _msgLimitMax below (#6177), so the two can no
-// longer drift. Keep this fallback value roughly in sync with the backend
-// _MAX_MSG_LIMIT for the mixed-version case where the server omits the field.
-const _MSG_LIMIT_MAX = 500;
-// Live server-advertised msg_limit ceiling. Declared at module scope with the
-// static fallback so the reload-width paths (_ensureMessagesLoaded /
-// _loadOlderMessages) always read a defined value even before the first
-// /api/session response lands; refreshed from `_msg_limit_max` on each load.
-let _msgLimitMax = _MSG_LIMIT_MAX;
+// Complete-turn pagination keeps one user question and all of its assistant,
+// reasoning, tool-call, and tool-result rows indivisible. The server advertises
+// its live ceiling; 100 is only the mixed-version fallback.
+const _TURN_LIMIT_MAX = 100;
+let _turnLimitMax = _TURN_LIMIT_MAX;
 let _sameSessionForceReloadHint = null;
 
-function _currentLoadedRenderableMessageCount(){
-  if(typeof _messageRenderableMessageCount==='function'){
-    try{return Math.max(0,Number(_messageRenderableMessageCount())||0);}
-    catch(_){}
-  }
+function _getTranscriptPageSize(){
+  const value=Number(typeof window!=='undefined'?window._transcriptPageSize:5);
+  const ceiling=Math.max(1,Number(_turnLimitMax)||_TURN_LIMIT_MAX);
+  return Number.isFinite(value)&&value>=1?Math.min(Math.floor(value),ceiling):5;
+}
+
+function _currentLoadedConversationTurnCount(){
   let count=0;
-  for(const m of (S.messages||[])){
-    if(m&&m.role&&m.role!=='tool') count++;
+  for(const message of (S.messages||[])){
+    if(message&&String(message.role||'').toLowerCase()==='user') count++;
   }
   return count;
 }
 
 function _captureSameSessionForceReloadHint(sid){
-  const loadedRenderableCount=_currentLoadedRenderableMessageCount();
+  const loadedTurnCount=_currentLoadedConversationTurnCount();
   const loadedMessageCount=Array.isArray(S.messages)?S.messages.length:0;
   const knownMessageCount=Number(S.session&&S.session.session_id===sid&&S.session.message_count)||loadedMessageCount;
-  if(!sid || (loadedRenderableCount<=0 && loadedMessageCount<=0)){
+  if(!sid || (loadedTurnCount<=0 && loadedMessageCount<=0)){
     _sameSessionForceReloadHint=null;
     return;
   }
   _sameSessionForceReloadHint={
     session_id:sid,
-    loaded_renderable_count:loadedRenderableCount,
+    loaded_turn_count:loadedTurnCount,
     loaded_message_count:loadedMessageCount,
     message_count:knownMessageCount,
     truncated:!!_messagesTruncated,
@@ -3054,20 +3038,17 @@ function _clearSameSessionForceReloadHint(sid){
   if(!sid || _sameSessionForceReloadHint.session_id===sid) _sameSessionForceReloadHint=null;
 }
 
-function _messageReloadLimitForSession(sid){
+function _messageReloadTurnLimitForSession(sid){
   const hint=_sameSessionForceReloadHint;
   if(hint&&hint.session_id===sid){
-    const loadedRenderableCount=Math.max(0,Number(hint.loaded_renderable_count)||0);
+    const loadedTurnCount=Math.max(0,Number(hint.loaded_turn_count)||0);
     const loadedMessageCount=Math.max(0,Number(hint.loaded_message_count)||0);
-    if(loadedRenderableCount>0 || loadedMessageCount>0){
+    if(loadedTurnCount>0 || loadedMessageCount>0){
       if(!hint.truncated) return null;
-      const previousMessageCount=Math.max(0,Number(hint.message_count)||0);
-      const currentMessageCount=Math.max(0,Number(S.session&&S.session.session_id===sid&&S.session.message_count)||0);
-      const appendedMessageCount=Math.max(0,currentMessageCount-previousMessageCount);
-      return Math.max(_INITIAL_MSG_LIMIT,loadedRenderableCount,loadedMessageCount+appendedMessageCount);
+      return Math.max(_getTranscriptPageSize(),loadedTurnCount);
     }
   }
-  return _INITIAL_MSG_LIMIT;
+  return _getTranscriptPageSize();
 }
 
 function _syncToolCallsForLoadedMessages(messages, sessionToolCalls){
@@ -3120,25 +3101,18 @@ async function _ensureMessagesLoaded(sid, opts) {
     _clearSameSessionForceReloadHint(sid);
     return;
   }
-  // Fetch session messages with a tail window for fast initial load.
-  const reloadLimit = _messageReloadLimitForSession(sid); // defaults to _INITIAL_MSG_LIMIT
-  // A reload window above the server's msg_limit ceiling would be clamped by
-  // the backend (returning only the last _MSG_LIMIT_MAX rows), which can
-  // silently SHRINK an already-loaded transcript that had more than the ceiling
-  // of rows visible (rows 400–999 replaced by 500–999). When the requested
-  // window exceeds the ceiling, fall back to the bare full-transcript request
-  // (no msg_limit / no expand_renderable) so a same-session refresh never drops
-  // already-loaded older rows (Codex gate #6154, silent row-loss).
-  const boundedReloadLimit = (reloadLimit && reloadLimit <= _msgLimitMax) ? reloadLimit : null;
-  const reloadLimitParam = boundedReloadLimit ? `&msg_limit=${boundedReloadLimit}` : '';
-  // Older frontends used expand_renderable=1 to request visible-row expansion.
-  // The server now counts msg_limit by visible transcript rows by default; keep
-  // the flag for compatibility with mixed-version deployments.
-  const expandParam = boundedReloadLimit ? '&expand_renderable=1' : '';
+  // Fetch complete conversation turns for fast initial load. A null limit means
+  // the previous view already held the full transcript, so preserve that state
+  // with the bare full-history request instead of shrinking it on refresh.
+  const reloadTurnLimit = _messageReloadTurnLimitForSession(sid);
+  const boundedReloadTurnLimit = reloadTurnLimit
+    ? Math.min(Math.max(1,reloadTurnLimit),_turnLimitMax)
+    : null;
+  const reloadLimitParam = boundedReloadTurnLimit ? `&turn_limit=${boundedReloadTurnLimit}` : '';
   let data;
   try {
     data = await api(
-      `/api/session?session_id=${encodeURIComponent(sid)}&messages=1&resolve_model=0${reloadLimitParam}${expandParam}`,
+      `/api/session?session_id=${encodeURIComponent(sid)}&messages=1&resolve_model=0${reloadLimitParam}`,
       {timeoutMs:120000}
     );
   } finally {
@@ -3149,7 +3123,7 @@ async function _ensureMessagesLoaded(sid, opts) {
   if (!data || !data.session) return;
   _messagesTruncated = !!data.session._messages_truncated;
   _oldestIdx = data.session._messages_offset || 0;
-  _msgLimitMax = data.session._msg_limit_max || _MSG_LIMIT_MAX;
+  _turnLimitMax = data.session._turn_limit_max || _TURN_LIMIT_MAX;
   // #3162: `msgs` is reassigned below by the #3018 ephemeral-field carry-forward,
   // so it must be `let`, not `const`. The `const` form threw a TypeError inside
   // _ensureMessagesLoaded() that surfaced as a "Failed to load conversation messages"
@@ -3191,8 +3165,8 @@ async function _ensureMessagesLoaded(sid, opts) {
     // message list (api/routes.py + api/todo_state.py). The earlier
     // messages=0 fetch in loadSession() does not include this field —
     // attach_todo_state is gated on `load_messages`. Without applying it
-    // here, long sessions whose latest todo write falls outside the
-    // _INITIAL_MSG_LIMIT tail would lose the panel on refresh: the
+    // here, long sessions whose latest todo write falls outside the bounded
+    // turn tail would lose the panel on refresh: the
     // legacy reverse-scan in _legacyTodosFromMessages() can only see the
     // tail S.messages, while the authoritative snapshot was already
     // computed by the server and is sitting in this very response.
@@ -3630,34 +3604,14 @@ async function _loadOlderMessages() {
   // rebuilt transcript (#1937).
   const startGeneration = _messagesGeneration;
   try {
-    // Two strategies, chosen by whether the growing tail window still fits under
-    // the server's msg_limit ceiling (_MSG_LIMIT_MAX, mirroring backend
-    // _MAX_MSG_LIMIT):
-    //
-    //  - Below the ceiling: ask for a larger authoritative tail window
-    //    (currentLoaded + _INITIAL_MSG_LIMIT). Post-#2716 the backend runs the
-    //    full append-only merge, so a larger msg_limit produces the same merged
-    //    transcript we'd get by stitching pages, without client-side index
-    //    bookkeeping. The newly exposed head is what we expose to the user.
-    //
-    //  - At/above the ceiling: the server clamps msg_limit, so the tail window
-    //    stops growing and this strategy would stall (the same clamped tail is
-    //    returned, olderMsgs -> 0). Switch to msg_before paging — a fixed
-    //    _INITIAL_MSG_LIMIT backward page keyed off _oldestIdx — which is
-    //    bounded and never hits the ceiling, so the head stays reachable for
-    //    arbitrarily long transcripts. (This is the same paging request the
-    //    race-fallback below uses, proven correct there.)
-    const requestedLimit = Math.max(_INITIAL_MSG_LIMIT, (S.messages || []).length + _INITIAL_MSG_LIMIT);
-    const useBeforePaging = requestedLimit >= _msgLimitMax;
-    const data = useBeforePaging
-      ? await api(
-          `/api/session?session_id=${encodeURIComponent(sid)}&messages=1&resolve_model=0&msg_before=${_oldestIdx}&msg_limit=${_INITIAL_MSG_LIMIT}`,
-          {timeoutMs:120000}
-        )
-      : await api(
-          `/api/session?session_id=${encodeURIComponent(sid)}&messages=1&resolve_model=0&msg_limit=${requestedLimit}`,
-          {timeoutMs:120000}
-        );
+    // Fetch exactly one backward page of complete turns. Unlike the old
+    // cumulative msg_limit strategy, request and merge cost stays O(page size)
+    // regardless of how much history the reader has already expanded.
+    const pageSize=_getTranscriptPageSize();
+    const data = await api(
+      `/api/session?session_id=${encodeURIComponent(sid)}&messages=1&resolve_model=0&msg_before=${_oldestIdx}&turn_limit=${pageSize}`,
+      {timeoutMs:120000}
+    );
     // Guard: api() may have redirected (401) and returned undefined.
     if (!data || !data.session) { _loadingOlder = false; return; }
     //  - response shape sane
@@ -3675,60 +3629,13 @@ async function _loadOlderMessages() {
     // counter and abort cleanly. _oldestIdx and _messagesTruncated were
     // already reset by the wholesale-replace path, so no rollback needed.
     if (_messagesGeneration !== startGeneration) return;
-    let responseSession = data.session;
-    let expandedMsgs = (responseSession.messages || []).filter(m => m && m.role);
-    const currentMsgs = (S.messages || []).filter(m => m && m.role);
-    const currentLen = currentMsgs.length;
-    // Suffix-continuity check: the cumulative tail is only safe to wholesale-
-    // replace when our currently-displayed messages are still its suffix. If
-    // the server appended new messages (or merge filtered something) while we
-    // were awaiting, the suffix won't line up — fall back to the legacy
-    // msg_before page so we never drop visible older messages on the floor.
-    // When useBeforePaging is true, `data` is a bounded msg_before OLDER page,
-    // not a cumulative tail. A raw-row-heavy older page whose visible text
-    // repeats the current tail could otherwise pass the suffix check below and
-    // be wholesale-replaced AS IF it were the full tail — silently discarding
-    // the current (newer) rows and marking history complete. Gate the suffix
-    // heuristic on !useBeforePaging so every msg_before page is always treated
-    // as an older page and prepended (Codex gate #6154, silent row-loss).
-    let tailMatches = !useBeforePaging && expandedMsgs.length >= currentLen;
-    if (tailMatches && currentLen > 0) {
-      const start = expandedMsgs.length - currentLen;
-      for (let i = 0; i < currentLen; i++) {
-        if (!_sameTranscriptMessage(expandedMsgs[start + i], currentMsgs[i])) {
-          tailMatches = false;
-          break;
-        }
-      }
-    }
-    let olderCount = Math.max(0, expandedMsgs.length - currentLen);
-    let olderMsgs = expandedMsgs.slice(0, olderCount);
-    let nextMessages = expandedMsgs;
-    if (!tailMatches) {
-      // Race fallback (or the over-ceiling msg_before primary path): keep the
-      // legacy index-page request as the correctness-preserving alternative.
-      // When useBeforePaging is true we already fetched a msg_before page as
-      // the primary `data`, so reuse it instead of re-fetching. Same guards
-      // reapplied because we just awaited again (skipped for the reuse case).
-      if (!useBeforePaging) {
-        const fallback = await api(
-          `/api/session?session_id=${encodeURIComponent(sid)}&messages=1&resolve_model=0&msg_before=${_oldestIdx}&msg_limit=${_INITIAL_MSG_LIMIT}`,
-          {timeoutMs:120000}
-        );
-        if (!fallback || !fallback.session) { _loadingOlder = false; return; }
-        if (!S.session || S.session.session_id !== sid) return;
-        if (_loadingSessionId !== null && _loadingSessionId !== sid) return;
-        if (_messagesGeneration !== startGeneration) return;
-        responseSession = fallback.session;
-      }
-      olderMsgs = (responseSession.messages || []).filter(m => m && m.role);
-      nextMessages = [...olderMsgs, ...S.messages];
-    }
+    const responseSession = data.session;
+    const olderMsgs = (responseSession.messages || []).filter(m => m && m.role);
     if (!olderMsgs.length) { _messagesTruncated = !!responseSession._messages_truncated; return; }
-    // Replace with the larger tail window and preserve scroll as if older
-    // messages were prepended. When the suffix check fails, nextMessages
-    // already encodes the legacy prepend fallback so the visible behavior
-    // matches the old msg_before page path exactly.
+    let nextMessages = [...olderMsgs, ...S.messages];
+    // A turn page is always an older raw-coordinate slice. Prepend it directly;
+    // never reinterpret it as a cumulative tail, even if content happens to
+    // resemble the current suffix.
     // Use $('messages') — the scrollable container (#msgInner is not scrollable).
     const container = $('messages');
     const prevScrollH = container ? container.scrollHeight : 0;

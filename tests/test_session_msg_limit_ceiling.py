@@ -81,17 +81,13 @@ def test_backend_exposes_msg_limit_max_in_session_response():
     assert 'raw["_msg_limit_max"] = _MAX_MSG_LIMIT' in _ROUTES_SRC
 
 
-def test_frontend_declares_live_ceiling_at_module_scope_with_fallback():
-    """`_msgLimitMax` MUST be declared at module scope (not an implicit global)
-    with the static fallback, so the reload-width paths read a DEFINED value
-    before the first /api/session response lands — otherwise a cold load reads
-    `undefined`, drops msg_limit, and full-loads every session."""
-    assert "let _msgLimitMax = _MSG_LIMIT_MAX;" in _SESSIONS_JS
-    # refreshed from the response metadata, falling back when the server omits it
-    assert "_msgLimitMax = data.session._msg_limit_max || _MSG_LIMIT_MAX;" in _SESSIONS_JS
+def test_frontend_declares_live_turn_ceiling_at_module_scope_with_fallback():
+    """Complete-turn paging must have a defined ceiling before first response."""
+    assert "let _turnLimitMax = _TURN_LIMIT_MAX;" in _SESSIONS_JS
+    assert "_turnLimitMax = data.session._turn_limit_max || _TURN_LIMIT_MAX;" in _SESSIONS_JS
 
 
-def test_frontend_reload_width_paths_read_the_live_ceiling():
-    """Both reload-width decisions read the live `_msgLimitMax`, not the mirror."""
-    assert "reloadLimit <= _msgLimitMax" in _SESSIONS_JS       # _ensureMessagesLoaded
-    assert "requestedLimit >= _msgLimitMax" in _SESSIONS_JS    # _loadOlderMessages
+def test_frontend_cold_load_clamps_to_the_live_turn_ceiling():
+    """Cold/reload windows use the server-advertised complete-turn ceiling."""
+    assert "Math.min(Math.max(1,reloadTurnLimit),_turnLimitMax)" in _SESSIONS_JS
+    assert "turn_limit=${boundedReloadTurnLimit}" in _SESSIONS_JS

@@ -2017,7 +2017,7 @@ function closeOtherLiveStreams(activeSid){
 
 function _transcriptPageSizeForSettlement(){
   const value=Number(typeof window!=='undefined'?window._transcriptPageSize:5);
-  return Number.isFinite(value)&&value>=1&&value<=9999?Math.floor(value):5;
+  return Number.isFinite(value)&&value>=1&&value<=100?Math.floor(value):5;
 }
 
 function _boundedDoneSessionSnapshot(previousMessages, completedSession, wasTruncated, previousOffset){
