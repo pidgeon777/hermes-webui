@@ -12,7 +12,7 @@ def test_stream_completion_syncs_rotated_session_id_to_tab_state():
     # completion (_finishDone) and settled-restore assignments; match the new shapes.
     completion_marker = re.compile(
         r"S\.session=d\.session;\s*"
-        r"S\.messages=_carryForwardEphemeralTurnFields\(S\.messages\|\|\[\], d\.session\.messages\|\|\[\]\);"
+        r"S\.messages=_carryForwardEphemeralTurnFields\(S\.messages\|\|\[\], _boundedDone\.messages\);"
     )
     settled_marker = "S.session=session;\n        const _nextMsgs3018=(session.messages||[]).filter(m=>m&&m.role);"
 

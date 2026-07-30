@@ -53,7 +53,7 @@ def test_session_switch_defers_model_resolution_without_blocking():
 def test_deferred_model_resolution_refreshes_context_metadata():
     src = (ROOT / "static" / "sessions.js").read_text(encoding="utf-8")
     start = src.index("function _resolveSessionModelForDisplaySoon")
-    end = src.index("const _INITIAL_MSG_LIMIT", start)
+    end = src.index("let _messagesTruncated = false", start)
     block = src[start:end]
 
     assert "S.session.context_length" in block, (

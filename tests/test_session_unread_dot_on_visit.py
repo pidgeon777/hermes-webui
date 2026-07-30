@@ -343,8 +343,8 @@ let _sessionCompletionUnread = null;
 let _messagesTruncated = false;
 let _oldestIdx = 0;
 let _messageRenderWindowSize = 0;
-const _MSG_LIMIT_MAX = 500;
-let _msgLimitMax = _MSG_LIMIT_MAX;
+const _TURN_LIMIT_MAX = 100;
+let _turnLimitMax = _TURN_LIMIT_MAX;
 let _pendingCarryForwardSnapshot = null;
 let _loadingSessionId = 'open';
 let _loadSessionGeneration = 0;
@@ -360,7 +360,7 @@ let S = {{ session: {{ session_id: 'open', message_count: 0 }}, messages: [], la
 
 // Stubs for the incidental side effects _ensureMessagesLoaded touches.
 function _clearSameSessionForceReloadHint() {{}}
-function _messageReloadLimitForSession() {{ return 0; }}
+function _messageReloadTurnLimitForSession() {{ return 0; }}
 function _syncToolCallsForLoadedMessages() {{}}
 function clearLiveToolCards() {{}}
 

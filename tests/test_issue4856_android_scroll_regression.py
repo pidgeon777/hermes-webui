@@ -360,9 +360,7 @@ def test_low_delta_wheel_intent_is_tracked_separately():
     # wheel (deltaY<0), not only the decisive deltaY<-30 sticky-unpin threshold.
     assert "let _lastMessageWheelIntentMs=-Infinity" in UI_JS
     assert "function _recentMessageWheelIntent" in UI_JS
-    rec_idx = UI_JS.find("function _recordNonMessageScrollIntent")
-    assert rec_idx != -1, "_recordNonMessageScrollIntent not found"
-    rec = UI_JS[rec_idx: rec_idx + 1400]
+    rec = _extract_fn_body("_recordNonMessageScrollIntent")
     assert "e.deltaY<0) _lastMessageWheelIntentMs=performance.now()" in rec, (
         "#4970: _recordNonMessageScrollIntent must record low-delta upward wheel "
         "intent (deltaY<0) separately from the decisive deltaY<-30 unpin."

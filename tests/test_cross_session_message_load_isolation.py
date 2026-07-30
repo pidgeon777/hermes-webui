@@ -14,6 +14,7 @@ import json
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -209,20 +210,9 @@ function createEnvironment() {
   globalThis._messagesTruncated = false;
   globalThis._oldestIdx = 0;
   globalThis._messageRenderWindowSize = 0;
-  globalThis._messageReloadLimitForSession = () => 2;
-  // sessions.js module-level const, referenced by _ensureMessagesLoaded's
-  // boundedReloadLimit ceiling check (#6152/#6154). Not one of the extracted
-  // functions, so define it in the harness (matching the real value) or the
-  // reload-width path resolves it as undefined -> boundedReloadLimit=null ->
-  // the fetch URL drops msg_limit/expand_renderable and mismatches the
-  // enqueued buildMessageUrl(), stalling the ordered api() harness.
-  globalThis._MSG_LIMIT_MAX = 500;
-  // #6177: _msgLimitMax is a module-scope `let` (live server-advertised ceiling,
-  // defaulting to _MSG_LIMIT_MAX). It's read by _ensureMessagesLoaded's
-  // boundedReloadLimit and _loadOlderMessages's useBeforePaging; the harness
-  // injects only the extracted functions, not module-level lets, so define it
-  // here or those reads resolve undefined -> wrong fetch URL -> ordered-api stall.
-  globalThis._msgLimitMax = 500;
+  globalThis._messageReloadTurnLimitForSession = () => 2;
+  globalThis._TURN_LIMIT_MAX = 100;
+  globalThis._turnLimitMax = 100;
   globalThis._currentMessageRenderWindowSize = () => 1;
   globalThis._messageRenderableMessageCount = () => 2;
 
@@ -306,7 +296,7 @@ function createEnvironment() {
   globalThis._resolveSessionIdFromSidebarLineage = (sid) => sid;
   globalThis._resolveSessionLineage = (sid) => sid;
 
-  globalThis._messageReloadLimitForSession = () => 2;
+  globalThis._messageReloadTurnLimitForSession = () => 2;
 
   globalThis._msgInner = { innerHTML: 'INIT_LOADING' };
   const _msgInput = { value: '' };
@@ -433,7 +423,7 @@ const API_ATLAS_RELOAD_MSGS = {
 function buildMessageUrl(sid, mode, suffix='') {
   const base = `/api/session?session_id=${encodeURIComponent(sid)}&messages=${mode}&resolve_model=0`;
   if (mode === 0) return base;
-  return `${base}&msg_limit=${_messageReloadLimitForSession()}&expand_renderable=1${suffix}`;
+  return `${base}&turn_limit=${_messageReloadTurnLimitForSession()}${suffix}`;
 }
 
 function makeCrossSessionCalls(apiHost) {
@@ -578,14 +568,23 @@ runAll()
 
 def _run_node(script: str) -> dict:
     assert NODE is not None, "node is required"
-    completed = subprocess.run(
-        [NODE, "--input-type=module", "-e", script],
-        cwd=str(REPO),
-        text=True,
-        capture_output=True,
-        timeout=60,
-        check=False,
-    )
+    # Windows limits process command lines to roughly 32 KiB. This harness embeds
+    # multiple real functions from sessions.js, so execute a temporary module
+    # instead of passing the full source through `node -e`.
+    with tempfile.NamedTemporaryFile("w", suffix=".mjs", encoding="utf-8", delete=False) as handle:
+        handle.write(script)
+        script_path = Path(handle.name)
+    try:
+        completed = subprocess.run(
+            [NODE, str(script_path)],
+            cwd=str(REPO),
+            text=True,
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+    finally:
+        script_path.unlink(missing_ok=True)
     assert completed.returncode == 0, completed.stderr or completed.stdout
     output_lines = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
     assert output_lines, f"node produced no parseable output\nstdout={completed.stdout}\nstderr={completed.stderr}"
@@ -626,16 +625,16 @@ def test_loadsession_cross_session_ordering_and_stale_reject_behavior():
     assert cross["apiCalls"][0] == "/api/session?session_id=sid-beacon&messages=0&resolve_model=0", (
         "first API call should target old session's metadata"
     )
-    assert cross["apiCalls"][1] == "/api/session?session_id=sid-beacon&messages=1&resolve_model=0&msg_limit=2&expand_renderable=1", (
+    assert cross["apiCalls"][1] == "/api/session?session_id=sid-beacon&messages=1&resolve_model=0&turn_limit=2", (
         "beacon transcript request should queue before atlas metadata resolves"
     )
     assert cross["apiCalls"][2] == "/api/session?session_id=sid-atlas&messages=0&resolve_model=0", (
         "second API call should target atlas metadata while stale beacon messages are in flight"
     )
-    assert cross["apiCalls"][3] == "/api/session?session_id=sid-atlas&messages=1&resolve_model=0&msg_limit=2&expand_renderable=1", (
+    assert cross["apiCalls"][3] == "/api/session?session_id=sid-atlas&messages=1&resolve_model=0&turn_limit=2", (
         "atlas should still fetch a transcript while beacon was stale"
     )
-    assert cross["apiCalls"].count("/api/session?session_id=sid-beacon&messages=1&resolve_model=0&msg_limit=2&expand_renderable=1") == 1, (
+    assert cross["apiCalls"].count("/api/session?session_id=sid-beacon&messages=1&resolve_model=0&turn_limit=2") == 1, (
         "stale overlap should still issue the Beacon transcript call, but it must not win"
     )
     _assert_atlas_wins(cross, label="cross-session-ordering")
@@ -645,19 +644,19 @@ def test_loadsession_cross_session_ordering_and_stale_reject_behavior():
     assert observed["apiCalls"][0] == "/api/session?session_id=sid-beacon&messages=0&resolve_model=0", (
         "idle-path race should start from old Beacon metadata"
     )
-    assert observed["apiCalls"][1] == "/api/session?session_id=sid-beacon&messages=1&resolve_model=0&msg_limit=2&expand_renderable=1", (
+    assert observed["apiCalls"][1] == "/api/session?session_id=sid-beacon&messages=1&resolve_model=0&turn_limit=2", (
         "Beacon transcript call should remain queued before Atlas metadata under observed race"
     )
     assert observed["apiCalls"][2] == "/api/session?session_id=sid-atlas&messages=0&resolve_model=0", (
         "Atlas metadata must start while Beacon continuation returns stale"
     )
-    assert observed["apiCalls"][3] == "/api/session?session_id=sid-atlas&messages=1&resolve_model=0&msg_limit=2&expand_renderable=1", (
+    assert observed["apiCalls"][3] == "/api/session?session_id=sid-atlas&messages=1&resolve_model=0&turn_limit=2", (
         "Atlas transcript request must still issue despite stale Beacon return"
     )
-    assert observed["apiCalls"].count("/api/session?session_id=sid-beacon&messages=1&resolve_model=0&msg_limit=2&expand_renderable=1") == 1, (
+    assert observed["apiCalls"].count("/api/session?session_id=sid-beacon&messages=1&resolve_model=0&turn_limit=2") == 1, (
         "stale Beacon transcript should occur once in observed race"
     )
-    assert observed["apiCalls"].count("/api/session?session_id=sid-atlas&messages=1&resolve_model=0&msg_limit=2&expand_renderable=1") == 1, (
+    assert observed["apiCalls"].count("/api/session?session_id=sid-atlas&messages=1&resolve_model=0&turn_limit=2") == 1, (
         "Atlas transcript must be issued once once stale Beacon is processed first"
     )
     _assert_atlas_wins(observed, label="observed-idle-cross-session-ordering")
@@ -672,7 +671,7 @@ def test_loadsession_cross_session_ordering_and_stale_reject_behavior():
     )
     assert stale["toastCalls"] == [], "stale reject must not surface toast for superseded load"
     assert stale["apiCalls"].count(
-        "/api/session?session_id=sid-atlas&messages=1&resolve_model=0&msg_limit=2&expand_renderable=1"
+        "/api/session?session_id=sid-atlas&messages=1&resolve_model=0&turn_limit=2"
     ) == 2, "both old and active loads should have attempted message fetch"
 
     assert cross["loadingSid"] is None, "load marker should be cleared after successful completion"

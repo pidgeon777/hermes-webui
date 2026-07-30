@@ -14,9 +14,10 @@ def test_topbar_uses_session_total_for_lazy_loaded_transcripts():
     assert "return t('n_messages',loadedCount);" in UI_JS
 
 
-def test_load_earlier_indicator_names_server_side_older_count():
-    assert "const serverOlderCount=hasServerOlder&&Number.isFinite(Number(_oldestIdx))?Math.max(0,Number(_oldestIdx)):0;" in UI_JS
-    assert "Load earlier messages (${serverOlderCount} older)" in UI_JS
+def test_load_earlier_indicator_names_configured_complete_turn_page():
+    assert "const historyTurnPageSize=(typeof _getTranscriptPageSize==='function')?_getTranscriptPageSize():5;" in UI_JS
+    assert "Load up to ${historyTurnPageSize} earlier" in UI_JS
+    assert "serverOlderCount" not in UI_JS
 
 
 def test_sync_topbar_does_not_count_only_loaded_tail_messages():
