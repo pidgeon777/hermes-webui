@@ -8493,6 +8493,25 @@ def _message_window_for_display(messages, msg_limit=None, msg_before=None, expan
     return window, start_idx
 
 
+def _turn_window_start_index(messages, before_idx, turn_limit) -> int:
+    """Find a complete-turn tail boundary by scanning only as far as needed."""
+    remaining = max(1, int(turn_limit))
+    found_user = False
+    start_idx = 0
+    for idx in range(before_idx - 1, -1, -1):
+        message = messages[idx]
+        if (
+            isinstance(message, dict)
+            and str(message.get("role") or "").strip().lower() == "user"
+        ):
+            found_user = True
+            start_idx = idx
+            remaining -= 1
+            if remaining == 0:
+                break
+    return start_idx if found_user else 0
+
+
 def _message_window_for_turns(messages, turn_limit=None, msg_before=None) -> tuple[list, int]:
     """Return complete user-led turns without slicing assistant work.
 
@@ -8505,22 +8524,12 @@ def _message_window_for_turns(messages, turn_limit=None, msg_before=None) -> tup
     before_idx = len(messages)
     if msg_before is not None:
         before_idx = max(0, min(int(msg_before), len(messages)))
-    source = messages[:before_idx]
-    if not source:
+    if before_idx <= 0:
         return [], 0
     if not turn_limit:
-        return source, 0
-    limit = max(1, int(turn_limit))
-    user_indices = [
-        idx
-        for idx, message in enumerate(source)
-        if isinstance(message, dict)
-        and str(message.get("role") or "").strip().lower() == "user"
-    ]
-    if not user_indices:
-        return source, 0
-    start_idx = user_indices[max(0, len(user_indices) - limit)]
-    return source[start_idx:], start_idx
+        return messages[:before_idx], 0
+    start_idx = _turn_window_start_index(messages, before_idx, turn_limit)
+    return messages[start_idx:before_idx], start_idx
 
 
 _LIMITED_TOOL_CONTENT_MAX_CHARS = 4096

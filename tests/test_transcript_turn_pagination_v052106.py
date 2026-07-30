@@ -48,6 +48,18 @@ def test_turn_window_msg_before_returns_complete_older_turns():
     assert window == messages[2:6]
 
 
+def test_turn_window_handles_no_user_legacy_prefix_without_dropping_data():
+    messages = [
+        {"role": "assistant", "content": "legacy imported prefix"},
+        {"role": "tool", "content": "legacy tool"},
+    ]
+
+    window, offset = _message_window_for_turns(messages, turn_limit=5)
+
+    assert offset == 0
+    assert window == messages
+
+
 def test_paginated_turn_payload_clips_pathological_tool_output_without_changing_boundaries():
     huge = "x" * (_LIMITED_TOOL_CONTENT_MAX_CHARS + 500)
     messages = [
