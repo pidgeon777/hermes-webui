@@ -8493,6 +8493,36 @@ def _message_window_for_display(messages, msg_limit=None, msg_before=None, expan
     return window, start_idx
 
 
+def _message_window_for_turns(messages, turn_limit=None, msg_before=None) -> tuple[list, int]:
+    """Return complete user-led turns without slicing assistant work.
+
+    A turn begins at a ``role:user`` row and owns every following assistant,
+    reasoning, tool-call, and tool-result row up to the next user row. The
+    returned offset remains in the full raw-message coordinate space used by
+    ``msg_before`` and the frontend scroll anchor.
+    """
+    messages = list(messages or [])
+    before_idx = len(messages)
+    if msg_before is not None:
+        before_idx = max(0, min(int(msg_before), len(messages)))
+    source = messages[:before_idx]
+    if not source:
+        return [], 0
+    if not turn_limit:
+        return source, 0
+    limit = max(1, int(turn_limit))
+    user_indices = [
+        idx
+        for idx, message in enumerate(source)
+        if isinstance(message, dict)
+        and str(message.get("role") or "").strip().lower() == "user"
+    ]
+    if not user_indices:
+        return source, 0
+    start_idx = user_indices[max(0, len(user_indices) - limit)]
+    return source[start_idx:], start_idx
+
+
 _LIMITED_TOOL_CONTENT_MAX_CHARS = 4096
 # Server-side ceiling on the ?msg_limit= tail-window size. A client could
 # otherwise request msg_limit=1000000 and force the server to assemble and
@@ -8520,6 +8550,23 @@ def _parse_msg_limit(raw):
     except (TypeError, ValueError):
         return None
     return max(1, min(value, _MAX_MSG_LIMIT))
+
+
+# A complete turn can contain many assistant/tool rows, so its ceiling is
+# intentionally much lower than the visible-row ceiling above. This bounds the
+# user-configurable history page while keeping ordinary 1-20 turn windows intact.
+_MAX_TURN_LIMIT = 100
+
+
+def _parse_turn_limit(raw):
+    """Parse and clamp the ``?turn_limit=`` complete-turn window size."""
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return max(1, min(value, _MAX_TURN_LIMIT))
 
 
 # Defensive row backstop for the GET /api/session display path's state.db read.
@@ -12484,6 +12531,11 @@ def handle_get(handler, parsed) -> bool:
         # clamping live in _parse_msg_limit so the expression has direct test
         # coverage; None means the bare no-msg_limit path (full transcript).
         msg_limit = _parse_msg_limit(query.get("msg_limit", [None])[0])
+        # ?turn_limit=N returns N complete user-led conversation turns. It is a
+        # bounded display request like msg_limit, but selection is aligned to
+        # role:user boundaries so assistant/tool activity is never split.
+        turn_limit = _parse_turn_limit(query.get("turn_limit", [None])[0])
+        bounded_display = msg_limit is not None or turn_limit is not None
         # ?msg_before=N — 0-based index into the full message array.
         # Returns messages before this index (for scroll-to-top lazy loading).
         # Combined with msg_limit for paging.
@@ -12587,7 +12639,7 @@ def handle_get(handler, parsed) -> bool:
                     # different slices of the same stitched conversation, merge
                     # them chronologically and dedupe exact repeats.
                     _all_msgs = _merged_session_messages_for_display(s, cli_messages)
-                elif msg_limit is not None:
+                elif bounded_display:
                     _all_msgs = _limited_webui_messages_for_display_with_sidecar(
                         s,
                         limited_sidecar_messages,
@@ -12631,13 +12683,20 @@ def handle_get(handler, parsed) -> bool:
                 _summary_message_count = None
                 _summary_last_message_at = None
             if load_messages:
-                _truncated_msgs, _messages_offset = _message_window_for_display(
-                    _all_msgs,
-                    msg_limit=msg_limit,
-                    msg_before=msg_before,
-                    expand_renderable=expand_renderable,
-                )
-                if msg_limit is not None:
+                if turn_limit is not None:
+                    _truncated_msgs, _messages_offset = _message_window_for_turns(
+                        _all_msgs,
+                        turn_limit=turn_limit,
+                        msg_before=msg_before,
+                    )
+                else:
+                    _truncated_msgs, _messages_offset = _message_window_for_display(
+                        _all_msgs,
+                        msg_limit=msg_limit,
+                        msg_before=msg_before,
+                        expand_renderable=expand_renderable,
+                    )
+                if bounded_display:
                     _truncated_msgs = _messages_for_limited_payload(_truncated_msgs)
                 _truncated_msgs = _hydrate_anchor_activity_scenes(
                     _truncated_msgs,
@@ -12652,7 +12711,7 @@ def handle_get(handler, parsed) -> bool:
             # Frontend uses this as cursor for scroll-to-top paging.
             _windowed_messages = (
                 load_messages
-                and msg_limit is not None
+                and bounded_display
                 and (msg_before is not None or len(_truncated_msgs) < len(_all_msgs))
             )
             # Resolve effective context_length with model-metadata fallback so
@@ -12815,10 +12874,11 @@ def handle_get(handler, parsed) -> bool:
             # Signal to the frontend that older messages were omitted. The
             # message window cursor already reflects visible-row pagination and
             # avoids false positives when raw hidden tool rows exceed msg_limit.
-            _truncated = load_messages and msg_limit is not None and _messages_offset > 0
+            _truncated = load_messages and bounded_display and _messages_offset > 0
             raw["_messages_truncated"] = _truncated
             raw["_messages_offset"] = _messages_offset
             raw["_msg_limit_max"] = _MAX_MSG_LIMIT
+            raw["_turn_limit_max"] = _MAX_TURN_LIMIT
             _t4 = _time.monotonic()
             if _diag: _diag.stage("t4_after_compact_and_merge")
             if effective_model:
