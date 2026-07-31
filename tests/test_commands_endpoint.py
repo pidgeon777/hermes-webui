@@ -5,6 +5,7 @@ import urllib.error
 import urllib.request
 import threading
 import time
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any, cast
 
@@ -660,6 +661,289 @@ def test_list_commands_returns_empty_for_empty_registry():
     hermes_cli is missing (the empty-or-missing case)."""
     from api.commands import list_commands
     assert list_commands(_registry=[]) == []
+
+
+def test_list_commands_includes_quick_commands_without_exposing_shell_text():
+    from api.commands import list_commands
+
+    config = {
+        "quick_commands": {
+            "quotas": {
+                "type": "exec",
+                "command": "python private_script.py --secret hidden",
+                "description": "Quota summary",
+            },
+            "quotas-json": {
+                "type": "alias",
+                "target": "/quotas --format json",
+                "description": "Quota JSON",
+            },
+        }
+    }
+
+    commands = list_commands(_registry=[], _config=config)
+
+    assert commands == [
+        {
+            "name": "quotas",
+            "description": "Quota summary",
+            "category": "Quick Command",
+            "aliases": [],
+            "args_hint": "",
+            "subcommands": [],
+            "cli_only": False,
+            "gateway_only": False,
+        },
+        {
+            "name": "quotas-json",
+            "description": "Quota JSON",
+            "category": "Quick Command",
+            "aliases": [],
+            "args_hint": "",
+            "subcommands": [],
+            "cli_only": False,
+            "gateway_only": False,
+        },
+    ]
+    assert "private_script.py" not in repr(commands)
+
+
+def test_quick_command_metadata_does_not_override_registry_names():
+    from api.commands import list_commands
+
+    registry = [
+        SimpleNamespace(
+            name="context",
+            description="Built-in context",
+            category="Session",
+            aliases=("ctx",),
+            args_hint="[all]",
+            subcommands=("all",),
+            cli_only=False,
+            gateway_only=False,
+        )
+    ]
+    config = {
+        "quick_commands": {
+            "context": {"type": "exec", "command": "must-not-win"},
+            "ctx": {"type": "exec", "command": "alias-must-not-win"},
+            "mine": {"type": "exec", "command": "safe"},
+        }
+    }
+
+    commands = list_commands(_registry=registry, _config=config)
+
+    assert [row["name"] for row in commands] == ["context", "mine"]
+    assert commands[0]["aliases"] == ["ctx"]
+    assert commands[0]["category"] == "Session"
+    assert commands[1]["category"] == "Quick Command"
+
+
+def test_quick_command_metadata_takes_precedence_over_plugin_name(monkeypatch):
+    import sys
+    from api.commands import list_commands
+
+    fake_plugins = ModuleType("hermes_cli.plugins")
+    fake_plugins.get_plugin_commands = lambda: {
+        "collision": {"description": "Plugin collision", "args_hint": ""},
+        "plugin-only": {"description": "Plugin only", "args_hint": ""},
+    }
+    monkeypatch.setitem(sys.modules, "hermes_cli.plugins", fake_plugins)
+
+    commands = list_commands(
+        _registry=[],
+        _config={
+            "quick_commands": {
+                "collision": {"type": "exec", "command": "quick-command"},
+            }
+        },
+    )
+
+    by_name = {row["name"]: row for row in commands}
+    assert by_name["collision"]["category"] == "Quick Command"
+    assert by_name["plugin-only"]["category"] == "Plugin"
+
+
+def test_quick_commands_load_inside_active_profile_context(monkeypatch):
+    from api import commands
+
+    events = []
+
+    class _ProfileContext:
+        def __enter__(self):
+            events.append("enter")
+
+        def __exit__(self, *_args):
+            events.append("exit")
+
+    monkeypatch.setattr(commands, "_bundle_profile_context", lambda purpose: events.append(purpose) or _ProfileContext())
+    monkeypatch.setattr("api.config.get_config", lambda: events.append("config") or {"quick_commands": {}})
+
+    assert commands._active_profile_config() == {"quick_commands": {}}
+    assert events == ["quick commands", "enter", "config", "exit"]
+
+
+def test_quick_command_subprocess_runs_inside_active_profile_context(monkeypatch):
+    from api import commands
+
+    events = []
+    config = {"quick_commands": {"profiled": {"type": "exec", "command": "profile-command"}}}
+
+    class _ProfileContext:
+        def __enter__(self):
+            events.append("enter")
+
+        def __exit__(self, *_args):
+            events.append("exit")
+
+    monkeypatch.setattr(commands, "_bundle_profile_context", lambda purpose: events.append(purpose) or _ProfileContext())
+    monkeypatch.setattr("api.config.get_config", lambda: events.append("config") or config)
+    monkeypatch.setattr(commands, "_quick_subprocess_env", lambda: events.append("env") or ({}, 0))
+    monkeypatch.setattr(
+        commands.subprocess,
+        "run",
+        lambda *_args, **_kwargs: events.append("run") or SimpleNamespace(returncode=0, stdout="ok", stderr=""),
+    )
+
+    assert commands.execute_quick_command("/profiled") == "ok"
+    assert events == ["quick command execution", "enter", "config", "env", "run", "exit"]
+
+
+def test_execute_quick_exec_uses_sanitized_environment_and_redacts_output(monkeypatch):
+    import sys
+    from api import commands
+
+    config = {
+        "quick_commands": {
+            "quotas": {
+                "type": "exec",
+                "command": "python quotas.py --format summary",
+                "timeout": 45,
+            }
+        }
+    }
+    captured = {}
+
+    fake_tools = ModuleType("tools")
+    fake_tools.__path__ = []
+    fake_env_pkg = ModuleType("tools.environments")
+    fake_env_pkg.__path__ = []
+    fake_local = ModuleType("tools.environments.local")
+    fake_local.build_subprocess_env = lambda: {"SAFE_ENV": "1"}
+    monkeypatch.setitem(sys.modules, "tools", fake_tools)
+    monkeypatch.setitem(sys.modules, "tools.environments", fake_env_pkg)
+    monkeypatch.setitem(sys.modules, "tools.environments.local", fake_local)
+
+    fake_compat = ModuleType("hermes_cli._subprocess_compat")
+    fake_compat.windows_hide_flags = lambda: 123
+    monkeypatch.setitem(sys.modules, "hermes_cli._subprocess_compat", fake_compat)
+
+    monkeypatch.setattr(
+        "api.helpers._redact_text",
+        lambda text, *, _enabled=None: text.replace("SECRET", "[REDACTED]"),
+    )
+
+    def fake_run(command, **kwargs):
+        captured["command"] = command
+        captured.update(kwargs)
+        return SimpleNamespace(returncode=0, stdout="quota SECRET\n", stderr="")
+
+    monkeypatch.setattr(commands.subprocess, "run", fake_run)
+
+    output = commands.execute_quick_command("/quotas --verbose; malicious", _config=config)
+
+    assert output == "quota [REDACTED]"
+    assert captured["command"] == "python quotas.py --format summary"
+    assert captured["shell"] is True
+    assert captured["capture_output"] is True
+    assert captured["text"] is True
+    assert captured["encoding"] == "utf-8"
+    assert captured["errors"] == "replace"
+    assert captured["timeout"] == 45
+    assert captured["env"] == {"SAFE_ENV": "1"}
+    assert captured["creationflags"] == 123
+
+
+def test_quick_command_output_uses_forced_webui_redaction(monkeypatch):
+    from api import commands
+
+    captured = {}
+
+    def fake_redact(text, *, _enabled=None):
+        captured["enabled"] = _enabled
+        return text.replace("SECRET", "[REDACTED]")
+
+    monkeypatch.setattr("api.helpers._redact_text", fake_redact)
+
+    assert commands._redact_quick_command_output("value SECRET") == "value [REDACTED]"
+    assert captured == {"enabled": True}
+
+
+def test_execute_quick_exec_reports_timeout_and_nonzero_exit(monkeypatch):
+    from api import commands
+
+    config = {
+        "quick_commands": {
+            "slow": {"type": "exec", "command": "slow-command", "timeout": 999},
+            "broken": {"type": "exec", "command": "broken-command"},
+        }
+    }
+    monkeypatch.setattr("api.config.get_config", lambda: config)
+    monkeypatch.setattr(commands, "_redact_quick_command_output", lambda text: text.replace("TOKEN", "[REDACTED]"))
+    monkeypatch.setattr(commands, "_quick_subprocess_env", lambda: ({"SAFE": "1"}, 0))
+
+    def timeout_run(*_args, **kwargs):
+        assert kwargs["timeout"] == 300
+        raise commands.subprocess.TimeoutExpired("slow-command", kwargs["timeout"])
+
+    monkeypatch.setattr(commands.subprocess, "run", timeout_run)
+    with pytest.raises(RuntimeError, match="timed out after 300s"):
+        commands.execute_quick_command("/slow")
+
+    monkeypatch.setattr(
+        commands.subprocess,
+        "run",
+        lambda *_args, **_kwargs: SimpleNamespace(returncode=7, stdout="", stderr="bad TOKEN"),
+    )
+    with pytest.raises(RuntimeError, match=r"Quick command 'broken' failed: bad \[REDACTED\]"):
+        commands.execute_quick_command("/broken")
+
+
+def test_quick_alias_resolves_recursively_and_rejects_cycles(monkeypatch):
+    from api import commands
+
+    config = {
+        "quick_commands": {
+            "short": {"type": "alias", "target": "/real --base"},
+            "real": {"type": "exec", "command": "real-command"},
+            "a": {"type": "alias", "target": "/b"},
+            "b": {"type": "alias", "target": "/a"},
+        }
+    }
+    seen = []
+
+    def fake_exec(command, *, _config=None):
+        seen.append(command)
+        return "done"
+
+    monkeypatch.setattr(commands, "_execute_quick_exec", fake_exec)
+
+    assert commands.execute_quick_command("/short extra", _config=config) == "done"
+    assert seen == ["/real --base extra"]
+
+    with pytest.raises(RuntimeError, match="alias cycle"):
+        commands.execute_quick_command("/a", _config=config)
+
+
+def test_commands_exec_dispatch_order_includes_quick_commands():
+    source = (Path(__file__).resolve().parents[1] / "api" / "commands.py").read_text(encoding="utf-8")
+    dispatcher = source[source.find("def execute_webui_command("):]
+    agent_idx = dispatcher.find("execute_agent_command")
+    quick_idx = dispatcher.find("execute_quick_command")
+    plugin_idx = dispatcher.find("execute_plugin_command")
+
+    assert -1 not in {agent_idx, quick_idx, plugin_idx}
+    assert agent_idx < quick_idx < plugin_idx
 
 
 def test_list_commands_degrades_when_agent_missing(monkeypatch):

@@ -469,7 +469,8 @@ def test_send_intercepts_reload_mcp_agent_command_before_agent_round_trip():
     intercept = MESSAGES_JS[intercept_idx:normal_send_idx]
 
     assert "const _agentCmdName=String(_agentCmd&&_agentCmd.name||_parsedCmd&&_parsedCmd.name||'')" in intercept
-    assert "if(_AGENT_COMMANDS_RUN_ON_WEBUI.has(_agentCmdName))" in intercept
+    assert "_AGENT_COMMANDS_RUN_ON_WEBUI.has(_agentCmdName)" in intercept
+    assert "_agentCmd&&_agentCmd.category==='Quick Command'" in intercept
     assert "executeAgentCommand(text,_agentCmd||{name:_agentCmdName},S.session.session_id)" in intercept
 
 
@@ -495,6 +496,17 @@ def test_contextrt_executes_even_when_command_metadata_is_unavailable():
     assert "_PLUGIN_COMMANDS_RUN_ON_WEBUI = new Set(['contextrt'])" in MESSAGES_JS
     assert "_PLUGIN_COMMANDS_RUN_ON_WEBUI.has(_agentCmdName)" in MESSAGES_JS
     assert "_agentCmd||{name:_agentCmdName}" in MESSAGES_JS
+
+
+def test_quick_commands_execute_locally_with_or_without_metadata():
+    assert "_agentCmd&&_agentCmd.category==='Quick Command'" in MESSAGES_JS
+    assert "executeAgentCommand(text,_agentCmd||{name:_agentCmdName},S.session.session_id)" in MESSAGES_JS
+    assert "_tryUnknownSlashAsWebuiCommand" in MESSAGES_JS
+    assert "executeAgentCommand(text,{name:commandName},sessionId)" in MESSAGES_JS
+
+
+def test_quick_command_metadata_is_exposed_to_autocomplete():
+    assert "cmd.category==='Quick Command'?'quick-command'" in COMMANDS_JS
 
 
 def test_reload_skills_agent_command_metadata_resolves_alias():
@@ -545,7 +557,8 @@ def test_unknown_slash_commands_get_deterministic_webui_response():
 
     assert "if(_bundleCmd){" in intercept
     assert "if(_agentCmd&&_agentCmd.cli_only)" in intercept
-    assert "if(_AGENT_COMMANDS_RUN_ON_WEBUI.has(_agentCmdName))" in intercept
+    assert "_AGENT_COMMANDS_RUN_ON_WEBUI.has(_agentCmdName)" in intercept
+    assert "_agentCmd&&_agentCmd.category==='Quick Command'" in intercept
     assert "_agentCmd&&_agentCmd.category==='Plugin'" in intercept
     assert "_PLUGIN_COMMANDS_RUN_ON_WEBUI.has(_agentCmdName)" in intercept
     assert "if(_parsedCmd&&!_cmd)" in intercept
@@ -553,6 +566,7 @@ def test_unknown_slash_commands_get_deterministic_webui_response():
     assert "Type /help to see what's available" in intercept
     assert "_looksLikeSlashPath" in intercept
     assert "if(!_agentCmd&&!_bundleCmd&&!_looksLikeSlashPath)" in intercept
+    assert "_tryUnknownSlashAsWebuiCommand" in intercept
 
 
 def test_unknown_slash_path_still_falls_through_to_agent():

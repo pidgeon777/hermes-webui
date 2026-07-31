@@ -7,6 +7,8 @@ so the frontend can still load with WEBUI_ONLY commands.
 from __future__ import annotations
 from contextlib import nullcontext
 import logging
+import re
+import subprocess
 import threading
 from typing import Any
 
@@ -32,6 +34,7 @@ _ALLOWED_AGENT_COMMANDS = frozenset({'reload-mcp', 'reload-skills', 'codex-runti
 _RELOAD_MCP_LOCK = threading.Lock()
 _RELOAD_SKILLS_LOCK = threading.Lock()
 _CODEX_RUNTIME_LOCK = threading.Lock()
+_QUICK_COMMAND_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
 
 def _parse_agent_command(command: str) -> tuple[str, str]:
@@ -67,6 +70,172 @@ def _bundle_profile_context(purpose: str):
     return profile_env_for_active_request(purpose, logger_override=logger)
 
 
+def _active_profile_config() -> dict[str, Any]:
+    """Load the active WebUI profile config without exposing raw command data."""
+
+    try:
+        from api.config import get_config
+    except ImportError:
+        return {}
+    try:
+        with _bundle_profile_context("quick commands"):
+            config = get_config() or {}
+    except Exception:
+        logger.warning("Failed to load quick commands for active profile", exc_info=True)
+        return {}
+    return config if isinstance(config, dict) else {}
+
+
+def _quick_command_entries(config: dict[str, Any]) -> list[dict[str, Any]]:
+    quick_commands = config.get("quick_commands") or {}
+    if not isinstance(quick_commands, dict):
+        return []
+    entries: list[dict[str, Any]] = []
+    for raw_name, raw_spec in sorted(quick_commands.items(), key=lambda item: str(item[0])):
+        name = str(raw_name or "").strip().lower()
+        if not _QUICK_COMMAND_NAME_RE.fullmatch(name) or name in _NEVER_EXPOSE:
+            continue
+        spec = raw_spec if isinstance(raw_spec, dict) else {}
+        command_type = str(spec.get("type") or "").strip().lower()
+        if command_type not in {"exec", "alias"}:
+            continue
+        entries.append({
+            "name": name,
+            "description": str(spec.get("description") or command_type).strip() or command_type,
+            "category": "Quick Command",
+            "aliases": [],
+            "args_hint": str(spec.get("args_hint") or "").strip(),
+            "subcommands": [],
+            "cli_only": False,
+            "gateway_only": False,
+        })
+    return entries
+
+
+def _quick_command_spec(command: str, config: dict[str, Any]) -> tuple[str, str, dict[str, Any]]:
+    name, arg_string = _parse_slash_command(command)
+    quick_commands = config.get("quick_commands") or {}
+    if not isinstance(quick_commands, dict):
+        raise KeyError(name)
+    spec = quick_commands.get(name)
+    if not isinstance(spec, dict):
+        raise KeyError(name)
+    command_type = str(spec.get("type") or "").strip().lower()
+    if command_type not in {"exec", "alias"}:
+        raise ValueError(f"Quick command '{name}' has unsupported type")
+    return name, arg_string, spec
+
+
+def _redact_quick_command_output(text: str) -> str:
+    try:
+        from api.helpers import _redact_text
+        return str(_redact_text(text, _enabled=True))
+    except Exception:
+        logger.warning("Quick command output redaction failed", exc_info=True)
+        return "[Quick command output redaction failed]"
+
+
+def _quick_subprocess_env() -> tuple[dict[str, str], int]:
+    from tools.environments.local import build_subprocess_env
+    from hermes_cli._subprocess_compat import windows_hide_flags
+
+    return build_subprocess_env(), windows_hide_flags()
+
+
+def _execute_quick_exec(command: str, *, _config=None) -> str:
+    """Execute one ``type: exec`` quick command."""
+
+    config = _active_profile_config() if _config is None else _config
+    if not isinstance(config, dict):
+        config = {}
+    name, arg_string, spec = _quick_command_spec(command, config)
+    if str(spec.get("type") or "").strip().lower() != "exec":
+        raise KeyError(name)
+    exec_cmd = str(spec.get("command") or "").strip()
+    if not exec_cmd:
+        raise ValueError(f"Quick command '{name}' has no command defined")
+    try:
+        timeout = int(spec.get("timeout", 30))
+    except (TypeError, ValueError):
+        timeout = 30
+    timeout = max(1, min(timeout, 300))
+
+    try:
+        sanitized_env, creationflags = _quick_subprocess_env()
+        result = subprocess.run(
+            exec_cmd,
+            shell=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            env=sanitized_env,
+            creationflags=creationflags,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"Quick command '{name}' timed out after {timeout}s") from exc
+    except Exception as exc:
+        raise RuntimeError(f"Quick command '{name}' failed to start") from exc
+    output = str(result.stdout or "").strip() or str(result.stderr or "").strip()
+    output = _redact_quick_command_output(output)
+    if result.returncode != 0:
+        detail = output or f"exit code {result.returncode}"
+        raise RuntimeError(f"Quick command '{name}' failed: {detail}")
+    return output or "Command returned no output"
+
+
+def execute_quick_command(
+    command: str,
+    *,
+    session_id: str = "",
+    _config=None,
+    _alias_chain: tuple[str, ...] = (),
+) -> str:
+    """Execute an active-profile quick command, resolving aliases safely."""
+
+    if _config is None:
+        try:
+            from api.config import get_config
+        except ImportError:
+            config = {}
+        else:
+            with _bundle_profile_context("quick command execution"):
+                config = get_config() or {}
+                return execute_quick_command(
+                    command,
+                    session_id=session_id,
+                    _config=config if isinstance(config, dict) else {},
+                    _alias_chain=_alias_chain,
+                )
+    else:
+        config = _config
+    if not isinstance(config, dict):
+        config = {}
+    name, arg_string, spec = _quick_command_spec(command, config)
+    command_type = str(spec.get("type") or "").strip().lower()
+    if command_type == "exec":
+        return _execute_quick_exec(command, _config=config)
+    if name in _alias_chain:
+        chain = " -> ".join((*_alias_chain, name))
+        raise RuntimeError(f"Quick command alias cycle: {chain}")
+    if len(_alias_chain) >= 16:
+        raise RuntimeError("Quick command alias depth exceeded")
+    target = str(spec.get("target") or "").strip()
+    if not target:
+        raise ValueError(f"Quick command '{name}' has no target defined")
+    if not target.startswith("/"):
+        target = f"/{target}"
+    if arg_string:
+        target = f"{target} {arg_string}"
+    return execute_webui_command(
+        target,
+        session_id=session_id,
+        _config=config,
+        _alias_chain=(*_alias_chain, name),
+    )
+
+
 def _normalize_agent_command_name(command: str) -> str:
     """Normalize slash text to a canonical command name."""
 
@@ -74,7 +243,7 @@ def _normalize_agent_command_name(command: str) -> str:
     return canonical
 
 
-def list_commands(_registry=None) -> list[dict[str, Any]]:
+def list_commands(_registry=None, _config=None) -> list[dict[str, Any]]:
     """Return COMMAND_REGISTRY entries as JSON-friendly dicts.
 
     Returns empty list if hermes_cli is not installed (graceful
@@ -108,11 +277,21 @@ def list_commands(_registry=None) -> list[dict[str, Any]]:
             'gateway_only': bool(cmd.gateway_only),
         })
 
-    # Include plugin-registered slash commands
+    existing_names = {
+        identity
+        for command in out
+        for identity in (command['name'], *command.get('aliases', []))
+    }
+    config = _active_profile_config() if _config is None else _config
+    for entry in _quick_command_entries(config if isinstance(config, dict) else {}):
+        if entry["name"] not in existing_names:
+            out.append(entry)
+            existing_names.add(entry["name"])
+
+    # Plugins follow quick commands, matching classic CLI dispatch precedence.
     try:
         from hermes_cli.plugins import get_plugin_commands
         plugin_cmds = get_plugin_commands() or {}
-        existing_names = {c['name'] for c in out}
         for cmd_name, cmd_info in plugin_cmds.items():
             if cmd_name in existing_names or cmd_name in _NEVER_EXPOSE:
                 continue
@@ -526,3 +705,28 @@ def execute_plugin_command(command: str, session_id: str = "") -> str:
         # class of failure occurred; full traceback lives in the server log.
         logger.warning("Plugin command %r execution failed", cmd_base, exc_info=True)
         return f"Plugin command error: {type(exc).__name__}"
+
+
+def execute_webui_command(
+    command: str,
+    *,
+    session_id: str = "",
+    _config=None,
+    _alias_chain: tuple[str, ...] = (),
+) -> str:
+    """Dispatch a WebUI command locally without entering the LLM loop."""
+
+    try:
+        return execute_agent_command(command, session_id=session_id)
+    except KeyError:
+        pass
+    try:
+        return execute_quick_command(
+            command,
+            session_id=session_id,
+            _config=_config,
+            _alias_chain=_alias_chain,
+        )
+    except KeyError:
+        pass
+    return execute_plugin_command(command, session_id=session_id)

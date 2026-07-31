@@ -216,7 +216,7 @@ function getMatchingCommands(prefix){
     matches.push({
       name,
       desc:String(cmd&&cmd.description||'').trim()||'Agent command',
-      source:cmd.category==='Plugin'?'plugin':'agent',
+      source:cmd.category==='Plugin'?'plugin':cmd.category==='Quick Command'?'quick-command':'agent',
     });
     seen.add(name);
   }

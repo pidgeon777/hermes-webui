@@ -15417,7 +15417,7 @@ def handle_post(handler, parsed) -> bool:
             return bad(handler, _sanitize_error(e), 500)
 
     if parsed.path == "/api/commands/exec":
-        from api.commands import execute_agent_command, execute_plugin_command
+        from api.commands import execute_webui_command
 
         command = str(body.get("command", "") or "").strip()
         session_id = str(body.get("session_id", "") or "").strip()
@@ -15425,20 +15425,11 @@ def handle_post(handler, parsed) -> bool:
             return bad(handler, "command is required")
 
         try:
-            return j(handler, {"output": execute_agent_command(command, session_id=session_id)})
-        except KeyError:
-            pass
-        except ValueError as e:
-            return bad(handler, str(e), 400)
-        except RuntimeError as e:
-            return bad(handler, _sanitize_error(e), 500)
-
-        try:
-            return j(handler, {"output": execute_plugin_command(command, session_id=session_id)})
+            return j(handler, {"output": execute_webui_command(command, session_id=session_id)})
         except ValueError as e:
             return bad(handler, str(e), 400)
         except KeyError:
-            return bad(handler, "Plugin command not found", 404)
+            return bad(handler, "Command not found", 404)
         except RuntimeError as e:
             return bad(handler, _sanitize_error(e), 500)
 

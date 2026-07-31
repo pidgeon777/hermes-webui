@@ -1136,6 +1136,16 @@ const _sessionTitleProvisionalBySid = new Map();
 const _AGENT_COMMANDS_RUN_ON_WEBUI = new Set(['reload-mcp', 'reload_mcp', 'reload-skills', 'reload_skills', 'codex-runtime', 'codex_runtime', 'credits', 'context']);
 const _PLUGIN_COMMANDS_RUN_ON_WEBUI = new Set(['contextrt']);
 
+async function _tryUnknownSlashAsWebuiCommand(text,commandName,sessionId){
+  try{
+    const output=await executeAgentCommand(text,{name:commandName},sessionId);
+    return {handled:true,output:String(output||'(no output)')};
+  }catch(e){
+    if(Number(e&&e.status)===404) return {handled:false,output:''};
+    return {handled:true,output:`Command error: ${e&&e.message||e}`};
+  }
+}
+
 function _clearStaleBusyStateBeforeSend({compressionRunning=false}={}){
   if(!S||!S.busy||compressionRunning) return false;
   const session=S.session||{};
@@ -1486,7 +1496,7 @@ async function send(){
         $('msg').value='';autoResize();hideCmdDropdown();return;
       }
       const _agentCmdName=String(_agentCmd&&_agentCmd.name||_parsedCmd&&_parsedCmd.name||'').trim().toLowerCase();
-      if(_AGENT_COMMANDS_RUN_ON_WEBUI.has(_agentCmdName)){
+      if(_AGENT_COMMANDS_RUN_ON_WEBUI.has(_agentCmdName)||(_agentCmd&&_agentCmd.category==='Quick Command')){
         if(!S.session){await newSession();await renderSessionList();}
         S.messages.push({role:'user',content:text,_ts:Date.now()/1000});
         let _agentOutput='(no output)';
@@ -1561,7 +1571,13 @@ async function send(){
       const _looksLikeSlashPath=_slashFirstWord.slice(1).includes('/');
       if(!_agentCmd&&!_bundleCmd&&!_looksLikeSlashPath){
         if(!S.session){await newSession();await renderSessionList();}
+        const _fallbackCommand=await _tryUnknownSlashAsWebuiCommand(text,_agentCmdName,S.session.session_id);
         S.messages.push({role:'user',content:text,_ts:Date.now()/1000});
+        if(_fallbackCommand.handled){
+          S.messages.push({role:'assistant',content:_fallbackCommand.output,_ts:Date.now()/1000});
+          renderMessages();
+          $('msg').value='';autoResize();hideCmdDropdown();return;
+        }
         S.messages.push({
           role:'assistant',
           content:`Unknown command /${_parsedCmd.name}. Type /help to see what's available, or resend without the leading slash to send as a regular message.`,
