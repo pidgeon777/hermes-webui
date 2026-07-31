@@ -275,11 +275,11 @@ def test_commands_exec_routes_credits_through_agent_dispatch(monkeypatch):
 
     calls = []
 
-    def _fake_execute_agent_command(command):
+    def _fake_execute_agent_command(command, session_id=""):
         calls.append(command)
         return "credits ok"
 
-    def _fake_execute_plugin_command(command):
+    def _fake_execute_plugin_command(command, session_id=""):
         raise AssertionError(f"plugin path should not run for {command!r}")
 
     monkeypatch.setattr(commands, "execute_agent_command", _fake_execute_agent_command)
@@ -292,6 +292,93 @@ def test_commands_exec_routes_credits_through_agent_dispatch(monkeypatch):
     assert calls == ["/credits"]
     assert handler.status == 200
     assert handler.json_body() == {"output": "credits ok"}
+
+
+def test_plugin_command_receives_webui_session_id(monkeypatch):
+    import api.commands as commands
+    from api import routes
+
+    class _PluginHandler:
+        def __init__(self, body_bytes: bytes):
+            self.status = None
+            self.sent_headers = []
+            self.body = bytearray()
+            self.wfile = self
+            self.rfile = io.BytesIO(body_bytes)
+            self.headers = {"Content-Length": str(len(body_bytes))}
+            self.request = None
+
+        def send_response(self, status):
+            self.status = status
+
+        def send_header(self, name, value):
+            self.sent_headers.append((name, value))
+
+        def end_headers(self):
+            pass
+
+        def write(self, data):
+            self.body.extend(data)
+
+        def json_body(self):
+            return json.loads(bytes(self.body).decode("utf-8"))
+
+    captured = {}
+
+    def _fake_agent(command, session_id=""):
+        raise KeyError("contextrt")
+
+    def _fake_plugin(command, session_id=""):
+        captured.update(command=command, session_id=session_id)
+        return "Context Runtime OFF"
+
+    monkeypatch.setattr(commands, "execute_agent_command", _fake_agent)
+    monkeypatch.setattr(commands, "execute_plugin_command", _fake_plugin)
+
+    raw = json.dumps({"command": "/contextrt status", "session_id": "webui-session-123"}).encode("utf-8")
+    handler = _PluginHandler(raw)
+    routes.handle_post(handler, SimpleNamespace(path="/api/commands/exec", query=""))
+
+    assert handler.status == 200
+    assert handler.json_body() == {"output": "Context Runtime OFF"}
+    assert captured == {"command": "/contextrt status", "session_id": "webui-session-123"}
+
+
+def test_commands_exec_cross_profile_guard_runs_before_dispatch():
+    from pathlib import Path
+
+    source = (Path(__file__).resolve().parents[1] / "api" / "routes.py").read_text(encoding="utf-8")
+    guard_idx = source.find('_guard_request_session_visibility(handler, parsed, body=body, method="POST")')
+    endpoint_idx = source.find('if parsed.path == "/api/commands/exec":')
+
+    assert guard_idx != -1
+    assert endpoint_idx != -1
+    assert guard_idx < endpoint_idx
+
+
+def test_context_agent_command_renders_webui_session_usage(monkeypatch):
+    from api import config
+    from api.commands import execute_agent_command
+
+    session = SimpleNamespace(
+        session_id="webui-session-123",
+        model="gpt-test",
+        context_length=100000,
+        last_prompt_tokens=25000,
+        input_tokens=30000,
+        output_tokens=2000,
+        cache_read_tokens=10000,
+        cache_write_tokens=500,
+        context_messages=[{"role": "user", "content": "hello"}],
+        compression_anchor_summary="summary",
+    )
+    monkeypatch.setitem(config.SESSIONS, session.session_id, session)
+
+    output = execute_agent_command('/context', session_id=session.session_id)
+
+    assert "Context Usage — gpt-test" in output
+    assert "25,000 / 100,000 tokens (25.0%)" in output
+    assert "Messages in model context: 1" in output
 
 
 def test_credits_command_returns_not_logged_in_message(monkeypatch):

@@ -1133,7 +1133,8 @@ const _sessionTitleProvisionalBySid = new Map();
 // their canonical command is registered on the backend (for example
 // /reload-mcp). Keep this intentionally narrow and include underscore variants
 // observed by users so typing either form still routes through executeAgentCommand.
-const _AGENT_COMMANDS_RUN_ON_WEBUI = new Set(['reload-mcp', 'reload_mcp', 'reload-skills', 'reload_skills', 'codex-runtime', 'codex_runtime', 'credits']);
+const _AGENT_COMMANDS_RUN_ON_WEBUI = new Set(['reload-mcp', 'reload_mcp', 'reload-skills', 'reload_skills', 'codex-runtime', 'codex_runtime', 'credits', 'context']);
+const _PLUGIN_COMMANDS_RUN_ON_WEBUI = new Set(['contextrt']);
 
 function _clearStaleBusyStateBeforeSend({compressionRunning=false}={}){
   if(!S||!S.busy||compressionRunning) return false;
@@ -1491,7 +1492,7 @@ async function send(){
         let _agentOutput='(no output)';
         try{
           _agentOutput=typeof executeAgentCommand==='function'
-            ? await executeAgentCommand(text,_agentCmd||{name:_agentCmdName})
+            ? await executeAgentCommand(text,_agentCmd||{name:_agentCmdName},S.session.session_id)
             : 'Agent command runtime unavailable in WebUI.';
         }catch(e){
           _agentOutput=`Agent command error: ${e&&e.message||e}`;
@@ -1500,13 +1501,13 @@ async function send(){
         renderMessages();
         $('msg').value='';autoResize();hideCmdDropdown();return;
       }
-      if(_agentCmd&&_agentCmd.category==='Plugin'){
+      if((_agentCmd&&_agentCmd.category==='Plugin')||_PLUGIN_COMMANDS_RUN_ON_WEBUI.has(_agentCmdName)){
         if(!S.session){await newSession();await renderSessionList();}
         S.messages.push({role:'user',content:text,_ts:Date.now()/1000});
         let _pluginOutput='(no output)';
         try{
           _pluginOutput=typeof executeAgentPluginCommand==='function'
-            ? await executeAgentPluginCommand(text,_agentCmd)
+            ? await executeAgentPluginCommand(text,_agentCmd||{name:_agentCmdName},S.session.session_id)
             : 'Plugin command runtime unavailable in WebUI.';
         }catch(e){
           _pluginOutput=`Plugin command error: ${e&&e.message||e}`;
@@ -1555,6 +1556,19 @@ async function send(){
           renderMessages();
           $('msg').value='';autoResize();hideCmdDropdown();return;
         }
+      }
+      const _slashFirstWord=String(text||'').trim().split(/\s+/,1)[0]||'';
+      const _looksLikeSlashPath=_slashFirstWord.slice(1).includes('/');
+      if(!_agentCmd&&!_bundleCmd&&!_looksLikeSlashPath){
+        if(!S.session){await newSession();await renderSessionList();}
+        S.messages.push({role:'user',content:text,_ts:Date.now()/1000});
+        S.messages.push({
+          role:'assistant',
+          content:`Unknown command /${_parsedCmd.name}. Type /help to see what's available, or resend without the leading slash to send as a regular message.`,
+          _ts:Date.now()/1000
+        });
+        renderMessages();
+        $('msg').value='';autoResize();hideCmdDropdown();return;
       }
     }
   }
