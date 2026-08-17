@@ -470,7 +470,7 @@ def test_send_intercepts_reload_mcp_agent_command_before_agent_round_trip():
 
     assert "const _agentCmdName=String(_agentCmd&&_agentCmd.name||_parsedCmd&&_parsedCmd.name||'')" in intercept
     assert "if(_AGENT_COMMANDS_RUN_ON_WEBUI.has(_agentCmdName))" in intercept
-    assert "executeAgentCommand(text,_agentCmd||{name:_agentCmdName})" in intercept
+    assert "executeAgentCommand(text,_agentCmd||{name:_agentCmdName},S.session.session_id)" in intercept
 
 
 def test_reload_mcp_reload_skills_and_codex_runtime_webui_intercept_aliases_are_defined_in_js_whitelist():
@@ -481,7 +481,20 @@ def test_reload_mcp_reload_skills_and_codex_runtime_webui_intercept_aliases_are_
     assert "'codex-runtime'" in MESSAGES_JS
     assert "'codex_runtime'" in MESSAGES_JS
     assert "'credits'" in MESSAGES_JS
+    assert "'context'" in MESSAGES_JS
     assert "if(_agentCmd&&_AGENT_COMMANDS_RUN_ON_WEBUI.has(_agentCmdName))" not in MESSAGES_JS
+
+
+def test_agent_and_plugin_command_transport_forwards_current_session_id():
+    assert "body:JSON.stringify({command,session_id})" in COMMANDS_JS
+    assert "executeAgentCommand(text,_agentCmd||{name:_agentCmdName},S.session.session_id)" in MESSAGES_JS
+    assert "executeAgentPluginCommand(text,_agentCmd||{name:_agentCmdName},S.session.session_id)" in MESSAGES_JS
+
+
+def test_contextrt_executes_even_when_command_metadata_is_unavailable():
+    assert "_PLUGIN_COMMANDS_RUN_ON_WEBUI = new Set(['contextrt'])" in MESSAGES_JS
+    assert "_PLUGIN_COMMANDS_RUN_ON_WEBUI.has(_agentCmdName)" in MESSAGES_JS
+    assert "_agentCmd||{name:_agentCmdName}" in MESSAGES_JS
 
 
 def test_reload_skills_agent_command_metadata_resolves_alias():
@@ -524,8 +537,8 @@ def test_codex_runtime_agent_command_metadata_resolves_alias():
     }
 
 
-def test_unknown_slash_commands_still_fall_through_to_agent():
-    """Only explicitly supported metadata-backed commands should be intercepted."""
+def test_unknown_slash_commands_get_deterministic_webui_response():
+    """Unknown command tokens must not consume an LLM call."""
     intercept_idx = MESSAGES_JS.find("Slash command intercept")
     normal_send_idx = MESSAGES_JS.find("const activeSid=S.session.session_id", intercept_idx)
     intercept = MESSAGES_JS[intercept_idx:normal_send_idx]
@@ -533,11 +546,22 @@ def test_unknown_slash_commands_still_fall_through_to_agent():
     assert "if(_bundleCmd){" in intercept
     assert "if(_agentCmd&&_agentCmd.cli_only)" in intercept
     assert "if(_AGENT_COMMANDS_RUN_ON_WEBUI.has(_agentCmdName))" in intercept
-    assert "if(_agentCmd&&_agentCmd.category==='Plugin')" in intercept
+    assert "_agentCmd&&_agentCmd.category==='Plugin'" in intercept
+    assert "_PLUGIN_COMMANDS_RUN_ON_WEBUI.has(_agentCmdName)" in intercept
     assert "if(_parsedCmd&&!_cmd)" in intercept
-    assert "if(!_agentCmd" not in intercept
-    assert "if(_agentCmd){" not in intercept
-    assert "else" not in intercept[intercept.find("if(_agentCmd&&_agentCmd.cli_only)") :]
+    assert "Unknown command /${_parsedCmd.name}" in intercept
+    assert "Type /help to see what's available" in intercept
+    assert "_looksLikeSlashPath" in intercept
+    assert "if(!_agentCmd&&!_bundleCmd&&!_looksLikeSlashPath)" in intercept
+
+
+def test_unknown_slash_path_still_falls_through_to_agent():
+    """Absolute paths beginning with slash are messages, not unknown commands."""
+    intercept_idx = MESSAGES_JS.find("Slash command intercept")
+    normal_send_idx = MESSAGES_JS.find("const activeSid=S.session.session_id", intercept_idx)
+    intercept = MESSAGES_JS[intercept_idx:normal_send_idx]
+
+    assert "_slashFirstWord.slice(1).includes('/')" in intercept
 
 
 def test_builtin_command_opt_outs_do_not_hit_agent_metadata_lookup():

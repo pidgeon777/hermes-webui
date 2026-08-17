@@ -15367,11 +15367,12 @@ def handle_post(handler, parsed) -> bool:
         from api.commands import execute_agent_command, execute_plugin_command
 
         command = str(body.get("command", "") or "").strip()
+        session_id = str(body.get("session_id", "") or "").strip()
         if not command:
             return bad(handler, "command is required")
 
         try:
-            return j(handler, {"output": execute_agent_command(command)})
+            return j(handler, {"output": execute_agent_command(command, session_id=session_id)})
         except KeyError:
             pass
         except ValueError as e:
@@ -15380,7 +15381,7 @@ def handle_post(handler, parsed) -> bool:
             return bad(handler, _sanitize_error(e), 500)
 
         try:
-            return j(handler, {"output": execute_plugin_command(command)})
+            return j(handler, {"output": execute_plugin_command(command, session_id=session_id)})
         except ValueError as e:
             return bad(handler, str(e), 400)
         except KeyError:

@@ -28,7 +28,7 @@ _AGENT_COMMAND_ALIASES = {
     'reload_skills': 'reload-skills',
     'codex_runtime': 'codex-runtime',
 }
-_ALLOWED_AGENT_COMMANDS = frozenset({'reload-mcp', 'reload-skills', 'codex-runtime', 'credits'})
+_ALLOWED_AGENT_COMMANDS = frozenset({'reload-mcp', 'reload-skills', 'codex-runtime', 'credits', 'context'})
 _RELOAD_MCP_LOCK = threading.Lock()
 _RELOAD_SKILLS_LOCK = threading.Lock()
 _CODEX_RUNTIME_LOCK = threading.Lock()
@@ -204,7 +204,7 @@ def resolve_bundle_command(command: str) -> dict[str, Any]:
     }
 
 
-def execute_agent_command(command: str) -> str:
+def execute_agent_command(command: str, session_id: str = "") -> str:
     """Execute a narrow allowlist of agent-side runtime commands."""
 
     canonical, arg_string = _parse_agent_command(command)
@@ -219,8 +219,54 @@ def execute_agent_command(command: str) -> str:
         return _run_codex_runtime_command(arg_string)
     if canonical == 'credits':
         return _run_credits_command()
+    if canonical == 'context':
+        return _run_context_command(session_id, arg_string)
 
     raise KeyError(canonical)
+
+
+def _run_context_command(session_id: str, arg_string: str = "") -> str:
+    """Render the current WebUI session's persisted context usage."""
+    from api.config import LOCK, SESSIONS
+
+    sid = str(session_id or "").strip()
+    if not sid:
+        return "No active WebUI session."
+    with LOCK:
+        session = SESSIONS.get(sid)
+    if session is None:
+        return "WebUI session not found."
+
+    def _nonnegative(value) -> int:
+        try:
+            return max(0, int(value or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    context_length = _nonnegative(getattr(session, "context_length", 0))
+    prompt_tokens = _nonnegative(getattr(session, "last_prompt_tokens", 0))
+    if not prompt_tokens:
+        prompt_tokens = _nonnegative(getattr(session, "input_tokens", 0))
+    pct = (prompt_tokens / context_length * 100.0) if context_length else 0.0
+    messages = getattr(session, "context_messages", None)
+    message_count = len(messages) if isinstance(messages, list) else 0
+    model = str(getattr(session, "model", "") or "unknown")
+    lines = [
+        f"🧠 Context Usage — {model}",
+        f"{prompt_tokens:,} / {context_length:,} tokens ({pct:.1f}%)" if context_length
+        else f"{prompt_tokens:,} tokens used (context limit unavailable)",
+        f"Messages in model context: {message_count}",
+    ]
+    if getattr(session, "compression_anchor_summary", None):
+        lines.append("Compression summary: present")
+    if str(arg_string or "").strip().lower() in {"all", "full", "details"}:
+        lines.extend([
+            f"Input tokens: {_nonnegative(getattr(session, 'input_tokens', 0)):,}",
+            f"Output tokens: {_nonnegative(getattr(session, 'output_tokens', 0)):,}",
+            f"Cache read tokens: {_nonnegative(getattr(session, 'cache_read_tokens', 0)):,}",
+            f"Cache write tokens: {_nonnegative(getattr(session, 'cache_write_tokens', 0)):,}",
+        ])
+    return "\n".join(lines)
 
 
 def _run_codex_runtime_command(arg_string: str) -> str:
@@ -431,7 +477,7 @@ def resolve_moa_config(preset: str | None = None) -> dict:
     return resolved
 
 
-def execute_plugin_command(command: str) -> str:
+def execute_plugin_command(command: str, session_id: str = "") -> str:
     """Execute a plugin-registered slash command and return printable output.
 
     Unknown commands raise ``KeyError`` so the HTTP layer can return 404.
@@ -453,6 +499,7 @@ def execute_plugin_command(command: str) -> str:
     try:
         from hermes_cli.plugins import (
             get_plugin_command_handler,
+            invoke_plugin_command,
             resolve_plugin_command_result,
         )
     except ImportError as exc:
@@ -469,7 +516,9 @@ def execute_plugin_command(command: str) -> str:
         raise KeyError(cmd_base)
 
     try:
-        result = resolve_plugin_command_result(handler(cmd_arg))
+        result = resolve_plugin_command_result(
+            invoke_plugin_command(handler, cmd_arg, session_id=str(session_id or ""))
+        )
         return str(result or "(no output)")
     except Exception as exc:
         # Don't leak raw exception str (paths, env, internal state) to the

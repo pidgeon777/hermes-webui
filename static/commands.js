@@ -424,20 +424,20 @@ function cliOnlyCommandResponse(cmdName, meta){
   return `\`/${name}\` is a Hermes CLI-only command and cannot run inside the WebUI.${detail}${extra}`;
 }
 
-async function executeAgentCommand(text,_meta){
-  return _runAgentCommandTransport(text,_meta);
+async function executeAgentCommand(text,_meta,session_id=''){
+  return _runAgentCommandTransport(text,_meta,session_id);
 }
 
-async function executeAgentPluginCommand(text,_meta){
-  return _runAgentCommandTransport(text,_meta);
+async function executeAgentPluginCommand(text,_meta,session_id=''){
+  return _runAgentCommandTransport(text,_meta,session_id);
 }
 
-async function _runAgentCommandTransport(text,_meta){
+async function _runAgentCommandTransport(text,_meta,session_id=''){
   const command=String(text||'').trim();
   if(!command) throw new Error('command is required');
   const data=await api('/api/commands/exec',{
     method:'POST',
-    body:JSON.stringify({command})
+    body:JSON.stringify({command,session_id})
   });
   return String(data&&data.output||'(no output)');
 }
