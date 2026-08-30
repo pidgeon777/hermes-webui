@@ -7131,6 +7131,12 @@ def _run_agent_streaming(
         # If cancelled, drop all further events except the cancel event itself
         if cancel_event.is_set() and not _success_writeback_committed and event not in ('cancel', 'error'):
             return
+        if event in ('done', 'apperror', 'cancel'):
+            try:
+                from api.session_events import publish_terminal_session_activity
+                publish_terminal_session_activity(event, data)
+            except Exception:
+                logger.debug("Failed to publish terminal session activity", exc_info=True)
         event_id = None
         if run_journal is not None:
             try:

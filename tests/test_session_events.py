@@ -211,6 +211,208 @@ def test_session_events_payload_tracks_profile_when_available():
         session_events.unsubscribe_session_events(q)
 
 
+def test_session_activity_patches_have_monotonic_per_session_revisions():
+    from api import session_events
+
+    session_events._reset_session_activity_revisions_for_tests()
+    q = session_events.subscribe_session_events()
+    try:
+        first = session_events.publish_session_activity(
+            "session-a",
+            reason="chat_start",
+            profile="profile-a",
+            patch={"message_count": 2, "is_streaming": True, "active_stream_id": "stream-a"},
+        )
+        other = session_events.publish_session_activity(
+            "session-b",
+            reason="chat_start",
+            profile="profile-a",
+            patch={"message_count": 4},
+        )
+        second = session_events.publish_session_activity(
+            "session-a",
+            reason="chat_done",
+            profile="profile-a",
+            patch={"message_count": 3, "is_streaming": False, "active_stream_id": None},
+        )
+
+        payload = q.get_nowait()
+        assert first < other < second
+        assert payload["activity_epoch"] == session_events.session_activity_epoch()
+        assert payload["type"] == "sessions_changed"
+        assert payload["profile"] == "profile-a"
+        assert payload["patches"]["session-a"]["revision"] == second
+        assert payload["patches"]["session-a"]["message_count"] == 3
+        assert payload["patches"]["session-a"]["is_streaming"] is False
+        assert payload["patches"]["session-a"]["active_stream_id"] is None
+        assert payload["patches"]["session-b"]["revision"] == other
+        assert payload["patches"]["session-b"]["message_count"] == 4
+        assert q.empty()
+    finally:
+        session_events.unsubscribe_session_events(q)
+
+
+def test_session_activity_patch_rejects_identity_and_unknown_fields():
+    from api import session_events
+
+    for patch in (
+        {"session_id": "other"},
+        {"revision": 99},
+        {"messages": []},
+        {"unexpected": "value"},
+    ):
+        try:
+            session_events.publish_session_activity("session-a", patch=patch)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"unsafe patch was accepted: {patch}")
+
+
+def test_cross_profile_coalescing_drops_scoped_patches_epoch_and_session_identity():
+    from api import session_events
+
+    session_events._reset_session_activity_revisions_for_tests(new_epoch="epoch-a")
+    q = session_events.subscribe_session_events()
+    try:
+        session_events.publish_session_activity(
+            "same-id",
+            reason="profile_a_start",
+            profile="profile-a",
+            patch={"title": "Secret A", "is_streaming": True},
+        )
+        session_events.publish_session_activity(
+            "same-id",
+            reason="profile_b_start",
+            profile="profile-b",
+            patch={"title": "Secret B", "is_streaming": True},
+        )
+
+        payload = q.get_nowait()
+        assert payload["type"] == "sessions_changed"
+        assert payload["reason"] == "profile_b_start"
+        assert "profile" not in payload
+        assert "session_id" not in payload
+        assert "patches" not in payload
+        assert "activity_epoch" not in payload
+        assert q.empty()
+    finally:
+        session_events.unsubscribe_session_events(q)
+
+
+def test_session_activity_epoch_changes_make_low_revisions_authoritative(monkeypatch):
+    from api import session_events
+
+    old_epoch = session_events.session_activity_epoch()
+    session_events._reset_session_activity_revisions_for_tests(new_epoch="new-authority")
+    try:
+        assert session_events.session_activity_epoch() == "new-authority"
+        assert session_events.publish_session_activity("session-a", patch={"message_count": 1}) == 1
+    finally:
+        session_events._reset_session_activity_revisions_for_tests(new_epoch=old_epoch)
+
+
+def test_semantic_session_activity_does_not_invalidate_global_session_cache():
+    from api import session_events
+
+    calls = []
+    session_events.add_session_list_changed_listener(calls.append)
+    q = session_events.subscribe_session_events()
+    try:
+        session_events.publish_session_activity(
+            "session-a",
+            profile="profile-a",
+            patch={"message_count": 3, "is_streaming": True},
+        )
+        assert q.get_nowait()["patches"]["session-a"]["message_count"] == 3
+        assert calls == []
+    finally:
+        session_events.unsubscribe_session_events(q)
+        session_events.remove_session_list_changed_listener(calls.append)
+
+
+def test_session_activity_from_payload_projects_only_sidebar_fields_and_preserves_null_override(monkeypatch):
+    from api import session_events
+
+    published = []
+    monkeypatch.setattr(
+        session_events,
+        "publish_session_activity",
+        lambda session_id, **kwargs: published.append((session_id, kwargs)) or 7,
+    )
+
+    revision = session_events.publish_session_activity_from_payload(
+        {
+            "session_id": "session-a",
+            "message_count": 12,
+            "last_message_at": 123.0,
+            "updated_at": 124.0,
+            "title": "Current title",
+            "messages": [{"role": "user", "content": "must not leak"}],
+            "input_tokens": 999,
+        },
+        reason="chat_done",
+        profile="profile-a",
+        overrides={"is_streaming": False, "active_stream_id": None},
+    )
+
+    assert revision == 7
+    assert published == [(
+        "session-a",
+        {
+            "reason": "chat_done",
+            "profile": "profile-a",
+            "patch": {
+                "message_count": 12,
+                "last_message_at": 123.0,
+                "updated_at": 124.0,
+                "title": "Current title",
+                "is_streaming": False,
+                "active_stream_id": None,
+            },
+        },
+    )]
+
+
+def test_terminal_stream_event_publishes_idle_patch_but_tokens_do_not(monkeypatch):
+    from api import session_events
+
+    published = []
+    monkeypatch.setattr(
+        session_events,
+        "publish_session_activity_from_payload",
+        lambda payload, **kwargs: published.append((payload, kwargs)) or 9,
+    )
+    session = {
+        "session_id": "session-a",
+        "profile": "profile-a",
+        "message_count": 5,
+        "last_message_at": 321.0,
+    }
+
+    assert session_events.publish_terminal_session_activity("token", {"text": "x"}) is False
+    assert session_events.publish_terminal_session_activity("done", {"session": session}) is True
+    assert published == [(
+        session,
+        {
+            "reason": "chat_done",
+            "profile": "profile-a",
+            "overrides": {"is_streaming": False, "active_stream_id": None},
+        },
+    )]
+
+
+def test_terminal_stream_event_without_session_snapshot_is_a_noop(monkeypatch):
+    from api import session_events
+
+    published = []
+    monkeypatch.setattr(session_events, "publish_session_activity_from_payload", published.append)
+
+    assert session_events.publish_terminal_session_activity("apperror", {"message": "failed"}) is False
+    assert session_events.publish_terminal_session_activity("cancel", None) is False
+    assert published == []
+
+
 def test_session_events_payload_omits_profile_for_default_root_alias(monkeypatch):
     from api import session_events
 

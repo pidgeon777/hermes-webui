@@ -687,6 +687,12 @@ def _run_gateway_chat_streaming(
     def put_gateway_event(event, data):
         if cancel_event.is_set() and not success_writeback_committed and event not in ("cancel", "error", "apperror"):
             return
+        if event in ("done", "apperror", "cancel"):
+            try:
+                from api.session_events import publish_terminal_session_activity
+                publish_terminal_session_activity(event, data)
+            except Exception:
+                logger.debug("Failed to publish gateway terminal session activity", exc_info=True)
         if event == "apperror" and isinstance(data, dict):
             data = data.copy()
             data.setdefault("session_id", session_id)

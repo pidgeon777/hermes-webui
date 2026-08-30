@@ -915,7 +915,12 @@ def test_server():
     real_skills  = HERMES_HOME / 'skills'
     test_skills  = TEST_STATE_DIR / 'skills'
     if real_skills.exists() and not test_skills.exists():
-        test_skills.symlink_to(real_skills)
+        try:
+            test_skills.symlink_to(real_skills, target_is_directory=True)
+        except OSError as exc:
+            if os.name != 'nt' or getattr(exc, 'winerror', None) != 1314:
+                raise
+            shutil.copytree(real_skills, test_skills)
 
     # Isolated cron state
     (TEST_STATE_DIR / 'cron').mkdir(parents=True, exist_ok=True)
@@ -979,6 +984,9 @@ def test_server():
     # Without this, the subprocess can make outbound requests that the
     # pytest-side block can't see.
     env["HERMES_WEBUI_TEST_NETWORK_BLOCK"] = "1"
+    env["PYTHONPATH"] = os.pathsep.join(
+        filter(None, (str(SERVER_SCRIPT.parent), env.get("PYTHONPATH")))
+    )
     env.update({
         "HERMES_WEBUI_WORKSPACE_GIT_DESTRUCTIVE": "1",
         # Small archive-extraction cap so the zip-bomb guard is exercisable

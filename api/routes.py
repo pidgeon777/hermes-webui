@@ -55,7 +55,9 @@ from api.compression_recovery import (
 )
 from api.session_events import (
     add_session_list_changed_listener,
+    publish_session_activity_from_payload,
     publish_session_list_changed,
+    session_activity_epoch,
     subscribe_session_events,
     unsubscribe_session_events,
 )
@@ -20800,6 +20802,28 @@ def _prepare_chat_start_session_for_stream(
             source=source,
         )
     s.save()
+    try:
+        activity_payload = s.compact()
+        materialized_count = len(getattr(s, "messages", None) or [])
+        pending_is_materialized = bool(
+            materialized_count and
+            isinstance(s.messages[-1], dict) and
+            s.messages[-1].get("role") == "user" and
+            " ".join(str(s.messages[-1].get("content") or "").split()) == " ".join(str(msg or "").split())
+        )
+        activity_payload["message_count"] = max(
+            int(activity_payload.get("message_count") or 0),
+            materialized_count,
+        ) + (0 if pending_is_materialized else 1) + 1
+        return publish_session_activity_from_payload(
+            activity_payload,
+            reason="chat_start",
+            profile=getattr(s, "profile", None),
+            overrides={"is_streaming": True, "active_stream_id": stream_id},
+        )
+    except Exception:
+        logger.debug("Failed to publish semantic chat-start activity", exc_info=True)
+        return None
 
 
 def _is_hidden_empty_session(s) -> bool:
@@ -20999,6 +21023,7 @@ def _start_chat_stream_for_session(
 
     session_lock = _get_session_agent_lock(s.session_id)
     diag.stage("session_lock_wait") if diag else None
+    activity_revision = None
     while True:
         with session_lock:
             locked_stream_id = getattr(s, "active_stream_id", None)
@@ -21024,7 +21049,7 @@ def _start_chat_stream_for_session(
                 stream_id = uuid.uuid4().hex
                 diag.stage("save_pending_state") if diag else None
                 was_hidden_empty_session = _is_hidden_empty_session(s)
-                _prepare_chat_start_session_for_stream(
+                activity_revision = _prepare_chat_start_session_for_stream(
                     s,
                     msg=msg,
                     attachments=attachments,
@@ -21096,6 +21121,8 @@ def _start_chat_stream_for_session(
     response = {
         "stream_id": stream_id,
         "session_id": s.session_id,
+        "activity_revision": activity_revision,
+        "activity_epoch": session_activity_epoch() if activity_revision is not None else None,
         "pending_started_at": s.pending_started_at,
         "turn_id": journal_event.get("turn_id"),
         "title": s.title,

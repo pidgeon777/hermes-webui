@@ -37,6 +37,43 @@ def test_prepare_chat_start_sets_provisional_title_for_default_session(tmp_path,
     assert saved[-1]["active_stream_id"] == "stream-1"
 
 
+def test_prepare_chat_start_publishes_semantic_activity_only_after_save(tmp_path, monkeypatch):
+    from api.models import Session
+    import api.routes as routes
+
+    order = []
+    monkeypatch.setattr(Session, "save", lambda self, *a, **k: order.append("save"))
+    monkeypatch.setattr(
+        routes,
+        "publish_session_activity_from_payload",
+        lambda payload, **kwargs: order.append((payload, kwargs)) or 7,
+    )
+
+    s = Session(session_id="semantic-start", title="Existing", messages=[{"role": "assistant", "content": "old", "timestamp": 100}])
+    revision = routes._prepare_chat_start_session_for_stream(
+        s,
+        msg="new turn",
+        attachments=[],
+        workspace=str(tmp_path),
+        model="test-model",
+        model_provider="test-provider",
+        stream_id="stream-1",
+        started_at=123.0,
+    )
+
+    assert order[0] == "save"
+    payload, kwargs = order[1]
+    assert payload["session_id"] == "semantic-start"
+    assert payload["message_count"] == 3
+    assert payload["last_message_at"] == 123.0
+    assert kwargs == {
+        "reason": "chat_start",
+        "profile": s.profile,
+        "overrides": {"is_streaming": True, "active_stream_id": "stream-1"},
+    }
+    assert revision == 7
+
+
 def test_prepare_chat_start_sets_provisional_title_in_eager_save_mode(tmp_path, monkeypatch):
     from api.models import Session
     import api.routes as routes
@@ -101,9 +138,19 @@ def test_start_chat_stream_response_includes_provisional_title(tmp_path, monkeyp
         def __init__(self, *args, **kwargs):
             self.args = args
             self.kwargs = kwargs
+            self.daemon = False
 
         def start(self):
+            target = self.kwargs.get("target")
+            if target is not None:
+                target(*self.kwargs.get("args", ()))
             return None
+
+        def join(self, timeout=None):
+            return None
+
+        def is_alive(self):
+            return False
 
     monkeypatch.setattr(routes.threading, "Thread", ImmediateThread)
 
@@ -124,6 +171,7 @@ def test_start_chat_stream_response_includes_provisional_title(tmp_path, monkeyp
 
     assert response["title"] == s.title
     assert response["title"] != "Untitled"
+    assert isinstance(response["activity_revision"], int)
 
 
 def test_prompt_provisional_title_still_counts_as_provisional_after_response():

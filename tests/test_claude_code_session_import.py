@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+
+import pytest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -75,7 +78,12 @@ def test_claude_code_scan_skips_symlinks_and_oversized_files(tmp_path):
     outside.mkdir()
     _write_jsonl(outside / "leaked.jsonl", [{"message": {"role": "user", "content": "do not import"}}])
     symlink_project = projects_dir / "symlink-project"
-    symlink_project.symlink_to(outside, target_is_directory=True)
+    try:
+        symlink_project.symlink_to(outside, target_is_directory=True)
+    except OSError as exc:
+        if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Windows symlink privilege is unavailable")
+        raise
 
     root_link = tmp_path / "root-link"
     root_link.symlink_to(projects_dir, target_is_directory=True)
